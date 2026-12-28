@@ -205,6 +205,49 @@ def test_error_backoff_and_cap(store: CrawlStore):
     assert store.conn.execute("SELECT COUNT(*) FROM crawl_errors").fetchone()[0] == 0
 
 
+def test_retryable_failed_listing_pages_filters_and_uses_index(store: CrawlStore):
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    error = RuntimeError("HTTP 503")
+    with store.transaction():
+        for page in ("6", "4", "0", "bad"):
+            store.log_error(
+                entity_type="listing", entity_id=page, operation="list", url=f"u/{page}", error=error, now=now
+            )
+        store.log_error(
+            entity_type="movie", entity_id="5", operation="detail", url="u/m5", error=error, now=now
+        )
+        # Page 2 with NULL next_retry_at is immediately due.
+        store.log_error(
+            entity_type="listing", entity_id="2", operation="list", url="u/2", error=error, now=now
+        )
+        store.conn.execute(
+            "UPDATE crawl_errors SET next_retry_at = NULL WHERE entity_type = 'listing' AND entity_id = '2'"
+        )
+        # Page 4 hits 3 attempts.
+        for _ in range(2):
+            store.log_error(
+                entity_type="listing", entity_id="4", operation="list", url="u/4", error=error, now=now
+            )
+
+    assert store.retryable_failed_listing_pages(max_attempts=6, now=now) == [2]
+    assert store.retryable_failed_listing_pages(max_attempts=6, now=now + timedelta(hours=3)) == [2, 4, 6]
+    assert store.retryable_failed_listing_pages(max_attempts=3, now=now + timedelta(days=30)) == [2, 6]
+
+    plan = " ".join(
+        row["detail"]
+        for row in store.conn.execute(
+            """
+            EXPLAIN QUERY PLAN
+            SELECT entity_id FROM crawl_errors
+            WHERE entity_type = 'listing' AND operation = 'list'
+              AND attempts < ? AND (next_retry_at IS NULL OR next_retry_at <= ?)
+            """,
+            (6, (now + timedelta(hours=3)).isoformat()),
+        ).fetchall()
+    )
+    assert "idx_crawl_errors_retry" in plan
+
+
 def test_stale_detail_selection(store: CrawlStore):
     seed(
         store,

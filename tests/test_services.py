@@ -352,3 +352,317 @@ def test_full_resume_does_not_backtrack_after_insertions(store: CrawlStore):
     full(store, resumed)
     assert min(resumed.page_calls) == 5  # no walk back: the resume page holds seen movies
     assert set(ids) <= detailed_ids(store)
+
+
+# --- failed listing page replay in sync latest ------------------------------------------------
+
+
+def _open_store(db_path: Path) -> CrawlStore:
+    from search_iwara.storage import connect, migrate
+
+    conn = connect(db_path)
+    migrate(conn)
+    return CrawlStore(conn)
+
+
+class RichFakeClient(FakeClient):
+    """FakeClient with unique titles (trigram + short CJK tokens) and per-movie entities."""
+
+    @staticmethod
+    def _title(source_site_id: int) -> str:
+        cjk_tokens = ["月", "星", "花", "風", "雪", "桜", "海", "空"]
+        short_tok = cjk_tokens[source_site_id % len(cjk_tokens)]
+        return f"archive_m{source_site_id:02d} {short_tok}{source_site_id % 10}"
+
+    async def fetch_listing_page(self, page: int) -> ListingPage:
+        self.page_calls.append(page)
+        await asyncio.sleep(0)
+        if page in self.failing_pages:
+            raise RetriesExhaustedError(self.listing_url(page), 3, "HTTP 503")
+        chunk = self.ids[(page - 1) * PAGE_SIZE : page * PAGE_SIZE]
+        items = [
+            MovieListItem(
+                mid,
+                self.movie_url(mid),
+                self._title(mid),
+                f"Author{mid % 4}",
+                None,
+                100 + mid * 10,
+                10 + mid,
+            )
+            for mid in chunk
+        ]
+        return ListingPage(page, self.last_page, items)
+
+    async def fetch_movie_detail(self, source_site_id: int) -> MovieDetail:
+        self.detail_calls.append(source_site_id)
+        await asyncio.sleep(0)
+        if source_site_id in self.failing_details:
+            raise self.failing_details[source_site_id]
+        return make_detail(
+            source_site_id,
+            title=self._title(source_site_id),
+            author=(100 + (source_site_id % 4), f"Author{source_site_id % 4}"),
+            tags=[(10 + (source_site_id % 5), f"tag{source_site_id % 5}")],
+            origins=[(20 + (source_site_id % 3), f"Origin{source_site_id % 3}")],
+            characters=[(30 + (source_site_id % 3), f"Char{source_site_id % 3}")],
+            views=100 + source_site_id * 10,
+            favorites=10 + source_site_id,
+            published_at=f"2026-06-{1 + (source_site_id % 28):02d} 12:00",
+        )
+
+
+def test_sync_latest_replays_due_failed_listing_page_and_matches_sync_full(tmp_path: Path):
+    from search_iwara.cli import LogProgress
+    from search_iwara.storage.search_index import verify_indexes
+
+    ids = list(range(24, 0, -1))  # 8 pages of 3; page 4 holds IDs [15, 14, 13]
+    baseline = _open_store(tmp_path / "baseline.sqlite3")
+    latest_store = _open_store(tmp_path / "latest.sqlite3")
+    try:
+        full_summary = full(baseline, RichFakeClient(ids))
+        assert full_summary.clean
+        assert total_movies(baseline) == 24
+
+        # Run 1: page 4 returns HTTP 503 -> 21 of 24 recovered, listing:4 recorded in crawl_errors.
+        run1 = latest(latest_store, RichFakeClient(ids, failing_pages={4}), stable_page_limit=3)
+        assert run1.failed_pages == 1
+        assert runs(latest_store) == [("latest", "partial")]
+        assert total_movies(latest_store) == 21
+        assert [
+            tuple(row)
+            for row in latest_store.conn.execute(
+                "SELECT entity_id, attempts FROM crawl_errors WHERE entity_type = 'listing' AND operation = 'list'"
+            ).fetchall()
+        ] == [("4", 1)]
+
+        # Backoff gating: before next_retry_at is due, page 4 is not replayed.
+        not_due_client = RichFakeClient(ids)
+        run_not_due = latest(latest_store, not_due_client, stable_page_limit=3)
+        assert not_due_client.page_calls == [1, 2, 3]
+        assert run_not_due.clean
+        assert total_movies(latest_store) == 21
+
+        # Expire backoff -> Run 2 replays page 4 (+ forward overlap page 5) and heals the catalog.
+        latest_store.conn.execute(
+            "UPDATE crawl_errors SET next_retry_at = '2000-01-01T00:00:00+00:00' "
+            "WHERE entity_type = 'listing' AND operation = 'list'"
+        )
+        healed_client = RichFakeClient(ids)
+        run2 = asyncio.run(
+            SyncService(latest_store, healed_client, OPTIONS).sync_latest(
+                stable_page_limit=3, progress=LogProgress()
+            )
+        )
+        assert run2.clean
+        assert run2.new_movies == 3
+        assert run2.details_fetched == 3
+        assert healed_client.page_calls == [1, 2, 3, 4, 5]
+        assert (
+            latest_store.conn.execute(
+                "SELECT COUNT(*) FROM crawl_errors WHERE entity_type = 'listing' AND operation = 'list'"
+            ).fetchone()[0]
+            == 0
+        )
+
+        # Match baseline across active IDs, archival metadata, entity_stats, app_meta, and FTS5.
+        def snapshot(s: CrawlStore) -> dict[str, object]:
+            movies = [
+                tuple(row)
+                for row in s.conn.execute(
+                    """
+                    SELECT m.source_site_id, m.title, m.status, m.published_at, m.view_count,
+                           m.favorite_count, a.source_site_id, m.detail_fetched_at IS NOT NULL
+                    FROM movies m
+                    LEFT JOIN authors a ON a.id = m.author_id
+                    ORDER BY m.source_site_id
+                    """
+                )
+            ]
+            stats = [
+                tuple(row)
+                for row in s.conn.execute(
+                    """
+                    SELECT kind, source_id, name, movie_count, total_views, total_favorites, popularity
+                    FROM entity_stats ORDER BY kind, source_id
+                    """
+                )
+            ]
+            active_meta = s.conn.execute("SELECT value FROM app_meta WHERE key = 'active_movies'").fetchone()[
+                0
+            ]
+            return {"movies": movies, "entity_stats": stats, "active_movies": active_meta}
+
+        assert snapshot(latest_store) == snapshot(baseline)
+        assert snapshot(latest_store)["active_movies"] == "24"
+
+        # FTS5 trigram (>= 3 chars) and short-token (1-2 CJK chars) recall for page-4 items.
+        search_latest = SearchStore(latest_store.conn)
+        search_base = SearchStore(baseline.conn)
+        for mid in (15, 14, 13):
+            trigram_q = f"archive_m{mid:02d}"
+            got = [
+                m.source_site_id
+                for m in search_latest.search(
+                    SearchFilters(q=trigram_q), page=1, page_size=50, max_results=1000
+                ).items
+            ]
+            exp = [
+                m.source_site_id
+                for m in search_base.search(
+                    SearchFilters(q=trigram_q), page=1, page_size=50, max_results=1000
+                ).items
+            ]
+            assert got == exp == [mid]
+        short_got = sorted(
+            m.source_site_id
+            for m in search_latest.search(
+                SearchFilters(q="空5"), page=1, page_size=50, max_results=1000
+            ).items
+        )
+        short_exp = sorted(
+            m.source_site_id
+            for m in search_base.search(SearchFilters(q="空5"), page=1, page_size=50, max_results=1000).items
+        )
+        assert 15 in short_got
+        assert short_got == short_exp
+
+        # Run 3: idempotent re-run produces zero duplicates and passes verify_indexes.
+        idempotent_client = RichFakeClient(ids)
+        run3 = latest(latest_store, idempotent_client, stable_page_limit=3)
+        assert idempotent_client.page_calls == [1, 2, 3]
+        assert run3.new_movies == 0
+        assert run3.details_fetched == 0
+        assert latest_store.conn.execute("SELECT COUNT(*) FROM movies").fetchone()[0] == 24
+        for table, col in (
+            ("movie_tags", "tag_id"),
+            ("movie_origins", "origin_id"),
+            ("movie_characters", "character_id"),
+        ):
+            total_rows = latest_store.conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+            distinct_rows = latest_store.conn.execute(
+                f"SELECT COUNT(*) FROM (SELECT DISTINCT movie_id, {col} FROM {table})"
+            ).fetchone()[0]
+            assert total_rows == distinct_rows
+        verify_indexes(latest_store.conn)
+    finally:
+        baseline.conn.close()
+        latest_store.conn.close()
+
+
+def test_sync_latest_replay_forward_overlap_recovers_shifted_movies(store: CrawlStore):
+    ids = list(range(24, 0, -1))  # 8 pages; page 4 = [15, 14, 13]
+    latest(store, FakeClient(ids, failing_pages={4}), stable_page_limit=3)
+    assert {15, 14, 13}.isdisjoint(detailed_ids(store))
+
+    # Two new uploads arrive before listing:4 is due; an intermediate run ingests them on page 1.
+    shifted_ids = [101, 100, *ids]  # page 4 = [17, 16, 15], page 5 = [14, 13, 12]
+    latest(store, FakeClient(shifted_ids), stable_page_limit=2)
+    assert {15, 14, 13}.isdisjoint(detailed_ids(store))
+
+    # Once listing:4 is due, replaying page 4 + forward overlap page 5 recovers all shifted movies.
+    store.conn.execute("UPDATE crawl_errors SET next_retry_at = '2000-01-01T00:00:00+00:00'")
+    client = FakeClient(shifted_ids)
+    summary = latest(store, client, stable_page_limit=2)
+    assert client.page_calls == [1, 2, 4, 5]
+    assert summary.clean
+    assert {15, 14, 13} <= detailed_ids(store)
+    assert total_movies(store) == 26
+
+
+def test_sync_latest_replay_respects_max_attempts_and_avoids_duplicate_visited_fetch(store: CrawlStore):
+    ids = list(range(24, 0, -1))
+    options = SyncOptions(detail_workers=2, list_prefetch_pages=2, commit_every=2, detail_max_attempts=2)
+
+    # Fail page 4 twice to reach detail_max_attempts=2.
+    asyncio.run(
+        SyncService(store, FakeClient(ids, failing_pages={4}), options).sync_latest(stable_page_limit=3)
+    )
+    store.conn.execute("UPDATE crawl_errors SET next_retry_at = '2000-01-01T00:00:00+00:00'")
+    asyncio.run(
+        SyncService(store, FakeClient(ids, failing_pages={4}), options).sync_latest(stable_page_limit=3)
+    )
+    assert store.conn.execute("SELECT attempts FROM crawl_errors WHERE entity_id = '4'").fetchone()[0] == 2
+
+    # At attempt cap, page 4 is skipped cleanly even when next_retry_at is in the past.
+    store.conn.execute("UPDATE crawl_errors SET next_retry_at = '2000-01-01T00:00:00+00:00'")
+    capped_client = FakeClient(ids)
+    summary = asyncio.run(SyncService(store, capped_client, options).sync_latest(stable_page_limit=3))
+    assert capped_client.page_calls == [1, 2, 3]
+    assert summary.clean
+
+    # If a due failed page (page 2) is already visited during the main scan, it is not fetched twice.
+    with store.transaction():
+        store.log_error(
+            entity_type="listing",
+            entity_id="2",
+            operation="list",
+            url="https://oreno3d.com/?page=2",
+            error=RetriesExhaustedError("u", 3, "HTTP 503"),
+        )
+    store.conn.execute("UPDATE crawl_errors SET next_retry_at = '2000-01-01T00:00:00+00:00'")
+    dedup_client = FakeClient(ids)
+    summary = asyncio.run(SyncService(store, dedup_client, options).sync_latest(stable_page_limit=3))
+    assert dedup_client.page_calls == [1, 2, 3]
+    assert summary.clean
+    assert (
+        store.conn.execute(
+            "SELECT COUNT(*) FROM crawl_errors WHERE entity_type = 'listing' AND entity_id = '2'"
+        ).fetchone()[0]
+        == 0
+    )
+
+
+def test_sync_latest_replay_respects_max_pages_and_consecutive_failures(store: CrawlStore):
+    ids = list(range(30, 0, -1))  # 10 pages
+    latest(store, FakeClient(ids, failing_pages={6}), stable_page_limit=2)
+    store.conn.execute("UPDATE crawl_errors SET next_retry_at = '2000-01-01T00:00:00+00:00'")
+
+    # max_pages=3 allows main scan [1, 2] + replay [6], stopping before overlap [7].
+    capped = FakeClient(ids)
+    summary = latest(store, capped, stable_page_limit=2, max_pages=3)
+    assert capped.page_calls == [1, 2, 6]
+    assert summary.pages_checked == 3
+
+    # Consecutive failures during replay stop at MAX_CONSECUTIVE_PAGE_FAILURES (3).
+    with store.transaction():
+        for p in (5, 6, 7, 8):
+            store.log_error(
+                entity_type="listing",
+                entity_id=str(p),
+                operation="list",
+                url=f"https://oreno3d.com/?page={p}",
+                error=RetriesExhaustedError("u", 3, "HTTP 503"),
+            )
+    store.conn.execute("UPDATE crawl_errors SET next_retry_at = '2000-01-01T00:00:00+00:00'")
+    failing = FakeClient(ids, failing_pages={5, 6, 7, 8})
+    summary = latest(store, failing, stable_page_limit=2)
+    assert failing.page_calls == [1, 2, 5, 6, 7]
+    assert summary.failed_pages == 3
+
+
+def test_sync_latest_replay_aborts_on_parser_drift_and_robots_unavailable(store: CrawlStore):
+    ids = list(range(24, 0, -1))
+    latest(store, FakeClient(ids, failing_pages={5}), stable_page_limit=2)
+
+    class ReplayDriftClient(FakeClient):
+        async def fetch_listing_page(self, page: int) -> ListingPage:
+            if page == 5:
+                return ListingPage(page, self.last_page, [])  # triggers ParserDriftError in _persist_listing
+            return await super().fetch_listing_page(page)
+
+    store.conn.execute("UPDATE crawl_errors SET next_retry_at = '2000-01-01T00:00:00+00:00'")
+    with pytest.raises(SyncAbortedError, match="parser drift"):
+        latest(store, ReplayDriftClient(ids), stable_page_limit=2)
+    assert runs(store)[-1] == ("latest", "failed")
+
+    class ReplayRobotsClient(FakeClient):
+        async def fetch_listing_page(self, page: int) -> ListingPage:
+            if page == 5:
+                raise RobotsUnavailableError("robots.txt unreachable")
+            return await super().fetch_listing_page(page)
+
+    store.conn.execute("UPDATE crawl_errors SET next_retry_at = '2000-01-01T00:00:00+00:00'")
+    with pytest.raises(RobotsUnavailableError):
+        latest(store, ReplayRobotsClient(ids), stable_page_limit=2)
+    assert runs(store)[-1] == ("latest", "failed")

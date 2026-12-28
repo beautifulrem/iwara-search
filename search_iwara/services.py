@@ -13,6 +13,7 @@ import asyncio
 import contextlib
 import logging
 import os
+from collections import deque
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -105,6 +106,7 @@ class SyncOptions:
     detail_refresh_after_hours: int = 72
     detail_refresh_limit: int = 500
     resume_overlap_pages: int = 1
+    listing_replay_overlap_pages: int = 1
     drift_abort_threshold: int = 5
 
     @classmethod
@@ -486,9 +488,11 @@ class SyncService:
         stable_pages = 0
         consecutive_failures = 0
         known_last_page: int | None = None  # unknown until a listing page parses
+        visited_pages: set[int] = set()
         page = 1
         async with _DetailPipeline(self.store, self.client, summary, self.options, progress) as pipeline:
             while stable_pages < stable_page_limit:
+                visited_pages.add(page)
                 summary.pages_checked += 1
                 try:
                     listing = await self.client.fetch_listing_page(page)
@@ -525,6 +529,16 @@ class SyncService:
                     break
                 page += 1
 
+            await self._replay_failed_listing_pages(
+                summary,
+                pipeline,
+                visited_pages=visited_pages,
+                known_last_page=known_last_page,
+                consecutive_failures=consecutive_failures,
+                max_pages=max_pages,
+                progress=progress,
+            )
+
             await pipeline.submit(self._retry_backlog())
             await pipeline.submit(
                 self.store.stale_detail_ids(
@@ -533,3 +547,79 @@ class SyncService:
                     limit=self.options.detail_refresh_limit,
                 )
             )
+
+    async def _replay_failed_listing_pages(
+        self,
+        summary: SyncSummary,
+        pipeline: _DetailPipeline,
+        *,
+        visited_pages: set[int],
+        known_last_page: int | None,
+        consecutive_failures: int,
+        max_pages: int | None,
+        progress: SyncProgress | None,
+    ) -> None:
+        due_pages = self.store.retryable_failed_listing_pages(max_attempts=self.options.detail_max_attempts)
+        due_set = set(due_pages)
+        pending: deque[tuple[int, bool]] = deque((page, True) for page in due_pages)
+        while pending:
+            if consecutive_failures >= MAX_CONSECUTIVE_PAGE_FAILURES:
+                break
+            if max_pages is not None and summary.pages_checked >= max_pages:
+                break
+            page, expand_overlap = pending.popleft()
+            if page in visited_pages:
+                continue
+            succeeded, known_last_page, consecutive_failures = await self._fetch_replay_page(
+                page,
+                summary=summary,
+                pipeline=pipeline,
+                visited_pages=visited_pages,
+                known_last_page=known_last_page,
+                consecutive_failures=consecutive_failures,
+                progress=progress,
+            )
+            if succeeded and expand_overlap and known_last_page is not None:
+                for offset in range(self.options.listing_replay_overlap_pages, 0, -1):
+                    neighbor = page + offset
+                    if neighbor <= known_last_page and neighbor not in visited_pages:
+                        pending.appendleft((neighbor, neighbor in due_set))
+
+    async def _fetch_replay_page(
+        self,
+        page: int,
+        *,
+        summary: SyncSummary,
+        pipeline: _DetailPipeline,
+        visited_pages: set[int],
+        known_last_page: int | None,
+        consecutive_failures: int,
+        progress: SyncProgress | None,
+    ) -> tuple[bool, int | None, int]:
+        visited_pages.add(page)
+        summary.pages_checked += 1
+        succeeded = False
+        try:
+            listing = await self.client.fetch_listing_page(page)
+        except (ParserDriftError, RobotsUnavailableError):
+            raise
+        except CrawlerError as exc:
+            self._record_page_failure(page, exc, summary)
+            consecutive_failures += 1
+            if consecutive_failures >= MAX_CONSECUTIVE_PAGE_FAILURES:
+                logger.error("stopping replay after %d consecutive listing failures", consecutive_failures)
+        else:
+            succeeded = True
+            consecutive_failures = 0
+            ids, _ = self._persist_listing(listing, summary)
+            await pipeline.submit(ids)
+            known_last_page = listing.last_page
+        if progress is not None:
+            progress.on_page_done(
+                mode="latest",
+                page=page,
+                pages_checked=summary.pages_checked,
+                stable_pages=None,
+                stable_limit=None,
+            )
+        return succeeded, known_last_page, consecutive_failures

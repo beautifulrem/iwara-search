@@ -522,6 +522,25 @@ class CrawlStore:
         ).fetchall()
         return [int(row["entity_id"]) for row in rows if ASCII_DIGITS_RE.fullmatch(str(row["entity_id"]))]
 
+    def retryable_failed_listing_pages(self, *, max_attempts: int, now: datetime | None = None) -> list[int]:
+        """Listing pages whose fetch failed, are due for a retry and haven't hit the cap."""
+
+        rows = self.conn.execute(
+            """
+            SELECT entity_id
+            FROM crawl_errors
+            WHERE entity_type = 'listing' AND operation = 'list'
+              AND attempts < ? AND (next_retry_at IS NULL OR next_retry_at <= ?)
+            ORDER BY CAST(entity_id AS INTEGER) ASC
+            """,
+            (max_attempts, _iso(now or datetime.now(UTC))),
+        ).fetchall()
+        return [
+            int(row["entity_id"])
+            for row in rows
+            if ASCII_DIGITS_RE.fullmatch(str(row["entity_id"])) and int(row["entity_id"]) >= 1
+        ]
+
     def movies_missing_detail(self) -> list[int]:
         rows = self.conn.execute(
             """
