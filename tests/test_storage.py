@@ -7,7 +7,15 @@ from pathlib import Path
 import pytest
 
 from search_iwara.models import MovieListItem, SearchFilters
-from search_iwara.storage import SCHEMA_VERSION, CrawlStore, RankingStore, SearchStore, connect, migrate
+from search_iwara.storage import (
+    SCHEMA_VERSION,
+    CrawlStore,
+    RankingStore,
+    SchemaVersionError,
+    SearchStore,
+    connect,
+    migrate,
+)
 from tests.factories import make_detail, seed
 
 BOOLEAN_FIXTURE = (
@@ -294,6 +302,25 @@ def test_migrate_is_idempotent(db_path: Path):
     with pytest.raises(RuntimeError, match="newer"):
         migrate(connection)
     connection.close()
+
+
+def test_migrate_rejects_newer_schema_with_rollback_guidance(db_path: Path) -> None:
+    connection = connect(db_path)
+    try:
+        assert migrate(connection) == SCHEMA_VERSION
+        future = SCHEMA_VERSION + 1
+        connection.execute(f"PRAGMA user_version = {future}")
+        with pytest.raises(SchemaVersionError) as exc_info:
+            migrate(connection)
+        assert isinstance(exc_info.value, RuntimeError)
+        message = str(exc_info.value)
+        assert f"v{future}" in message
+        assert f"v{SCHEMA_VERSION}" in message
+        assert "upgrade search-iwara" in message
+        assert "restore a backup" in message
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == future
+    finally:
+        connection.close()
 
 
 def test_migrates_legacy_database_and_sanitises_urls(tmp_path: Path):

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import sqlite3
 from pathlib import Path
 from types import TracebackType
@@ -60,6 +61,33 @@ def test_db_migrate_and_refresh(tmp_path: Path) -> None:
     assert "0 migration(s)" in output
     code, _ = invoke("db", "refresh", "--db-path", str(db))
     assert code == 0
+
+
+def test_db_migrate_schema_mismatch_exits_cleanly_without_modifying_db(tmp_path: Path) -> None:
+    db = tmp_path / "db.sqlite3"
+    code, _ = invoke("db", "migrate", "--db-path", str(db))
+    assert code == 0
+
+    future = SCHEMA_VERSION + 1
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute(f"PRAGMA user_version = {future}")
+        conn.commit()
+    finally:
+        conn.close()
+
+    before_sha256 = hashlib.sha256(db.read_bytes()).hexdigest()
+    result = runner.invoke(cli.app, ["db", "migrate", "--db-path", str(db)])
+
+    assert result.exit_code == cli.EXIT_FAILURES
+    assert result.stdout == ""
+    assert "Traceback" not in result.stderr
+    assert "SchemaVersionError" not in result.stderr
+    assert f"v{future}" in result.stderr
+    assert f"v{SCHEMA_VERSION}" in result.stderr
+    assert "upgrade search-iwara" in result.stderr
+    assert "restore a backup" in result.stderr
+    assert hashlib.sha256(db.read_bytes()).hexdigest() == before_sha256
 
 
 def test_db_backup_rotates(tmp_path: Path) -> None:

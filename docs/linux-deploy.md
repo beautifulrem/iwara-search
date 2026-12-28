@@ -195,4 +195,7 @@ sudo rm -f /opt/search-iwara/data/oreno3d.sqlite3-wal /opt/search-iwara/data/ore
 sudo systemctl start search-iwara-web.service search-iwara-sync.timer
 ```
 
+> [!NOTE]
+> **Rolling back from `v0.3.0` (Schema v5) to `v0.2.2` (Schema v4):** Restore a Schema v4 `.sqlite3` backup rather than opening a Schema v5 database with `v0.2.2`, and remove or archive newer `.sqlite3.gz` files from the backup directory so `v0.2.2`'s `*.sqlite3` rotation does not leave them unrotated.
+
 For common deployment issues, see [docs/troubleshooting.md](troubleshooting.md).
