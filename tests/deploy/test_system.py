@@ -1,6 +1,12 @@
 from __future__ import annotations
 
+import grp
+import os
+import pwd
+import stat
 import subprocess
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from search_iwara_deploy import shell, system
@@ -99,3 +105,212 @@ def test_named_site_or_custom_default_is_left_alone(tmp_path):  # type: ignore[n
     default_link.symlink_to(custom)
     assert system.disable_stock_default_site(make_config(server_name="_"), paths) is None
     assert default_link.is_symlink()
+
+
+def _patch_prepare_env(monkeypatch: pytest.MonkeyPatch) -> tuple[list[int], list[int]]:
+    uid = os.getuid()
+    gid = os.getgid()
+    monkeypatch.setattr(pwd, "getpwnam", lambda _user: SimpleNamespace(pw_uid=uid))
+    monkeypatch.setattr(grp, "getgrnam", lambda _group: SimpleNamespace(gr_gid=gid))
+
+    fchown_inodes: list[int] = []
+    fchmod_inodes: list[int] = []
+    real_fchown = os.fchown
+    real_fchmod = os.fchmod
+
+    def spy_fchown(fd: int, target_uid: int, target_gid: int) -> None:
+        fchown_inodes.append(os.fstat(fd).st_ino)
+        real_fchown(fd, target_uid, target_gid)
+
+    def spy_fchmod(fd: int, mode: int) -> None:
+        fchmod_inodes.append(os.fstat(fd).st_ino)
+        real_fchmod(fd, mode)
+
+    def forbid_chown(*args: object, **kwargs: object) -> None:
+        raise AssertionError(f"path-based os.chown must not be called: {args!r} {kwargs!r}")
+
+    monkeypatch.setattr(os, "fchown", spy_fchown)
+    monkeypatch.setattr(os, "fchmod", spy_fchmod)
+    monkeypatch.setattr(os, "chown", forbid_chown)
+    return fchown_inodes, fchmod_inodes
+
+
+def test_prepare_directories_creates_and_chowns_real_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fchown_inodes, _ = _patch_prepare_env(monkeypatch)
+    app_dir = tmp_path / "app"
+    app_dir.mkdir()
+    data_dir = tmp_path / "data"
+    backup_dir = data_dir / "backups"
+    db_path = data_dir / "oreno3d.sqlite3"
+    cfg = make_config(app_dir=str(app_dir), db_path=str(db_path), backup_dir=str(backup_dir))
+
+    # Fresh install: directories do not exist yet, DB/WAL/SHM are absent.
+    system.prepare_directories(cfg)
+    assert data_dir.is_dir()
+    assert backup_dir.is_dir()
+    assert stat.S_IMODE(data_dir.stat().st_mode) == 0o750
+    assert stat.S_IMODE(backup_dir.stat().st_mode) == 0o750
+    assert set(fchown_inodes) == {data_dir.stat().st_ino, backup_dir.stat().st_ino}
+
+    # Existing DB + WAL + backup file, missing SHM, and a non-regular entry (subdir) in backup_dir.
+    fchown_inodes.clear()
+    wal_path = Path(f"{db_path}-wal")
+    backup_file = backup_dir / "snap.sqlite3.gz"
+    subdir = backup_dir / "subdir"
+    db_path.write_bytes(b"db")
+    wal_path.write_bytes(b"wal")
+    backup_file.write_bytes(b"bak")
+    subdir.mkdir()
+
+    system.prepare_directories(cfg)
+    assert set(fchown_inodes) == {
+        data_dir.stat().st_ino,
+        backup_dir.stat().st_ino,
+        db_path.stat().st_ino,
+        wal_path.stat().st_ino,
+        backup_file.stat().st_ino,
+    }
+    assert subdir.stat().st_ino not in fchown_inodes
+
+
+def test_prepare_directories_rejects_symlinked_backup_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fchown_inodes, fchmod_inodes = _patch_prepare_env(monkeypatch)
+    app_dir = tmp_path / "app"
+    app_dir.mkdir()
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir(mode=0o700)
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    backup_dir = data_dir / "backups"
+    backup_dir.symlink_to(outside_dir)
+    cfg = make_config(
+        app_dir=str(app_dir),
+        db_path=str(data_dir / "oreno3d.sqlite3"),
+        backup_dir=str(backup_dir),
+    )
+
+    with pytest.raises(system.DeployError, match="symlink"):
+        system.prepare_directories(cfg)
+
+    outside_ino = outside_dir.stat().st_ino
+    assert stat.S_IMODE(outside_dir.stat().st_mode) == 0o700
+    assert outside_ino not in fchown_inodes
+    assert outside_ino not in fchmod_inodes
+
+
+def test_prepare_directories_rejects_symlinked_wal_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fchown_inodes, _ = _patch_prepare_env(monkeypatch)
+    app_dir = tmp_path / "app"
+    app_dir.mkdir()
+    outside_file = tmp_path / "outside-canary"
+    outside_file.write_text("canary", encoding="utf-8")
+    data_dir = tmp_path / "data"
+    backup_dir = data_dir / "backups"
+    data_dir.mkdir()
+    backup_dir.mkdir()
+    (data_dir / "oreno3d.sqlite3-wal").symlink_to(outside_file)
+    cfg = make_config(
+        app_dir=str(app_dir),
+        db_path=str(data_dir / "oreno3d.sqlite3"),
+        backup_dir=str(backup_dir),
+    )
+
+    with pytest.raises(system.DeployError, match="symlink"):
+        system.prepare_directories(cfg)
+
+    assert outside_file.stat().st_ino not in fchown_inodes
+
+
+def test_prepare_directories_rejects_symlink_inside_backup_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fchown_inodes, _ = _patch_prepare_env(monkeypatch)
+    app_dir = tmp_path / "app"
+    app_dir.mkdir()
+    outside_file = tmp_path / "outside-canary"
+    outside_file.write_text("canary", encoding="utf-8")
+    data_dir = tmp_path / "data"
+    backup_dir = data_dir / "backups"
+    data_dir.mkdir()
+    backup_dir.mkdir()
+    (backup_dir / "canary-link").symlink_to(outside_file)
+    cfg = make_config(
+        app_dir=str(app_dir),
+        db_path=str(data_dir / "oreno3d.sqlite3"),
+        backup_dir=str(backup_dir),
+    )
+
+    with pytest.raises(system.DeployError, match="symlink"):
+        system.prepare_directories(cfg)
+
+    assert outside_file.stat().st_ino not in fchown_inodes
+
+
+def test_prepare_directories_rejects_non_root_symlinked_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fchown_inodes, fchmod_inodes = _patch_prepare_env(monkeypatch)
+    app_dir = tmp_path / "app"
+    app_dir.mkdir()
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir(mode=0o700)
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    (data_dir / "nested").symlink_to(outside_dir)
+    backup_dir = data_dir / "nested" / "backups"
+    cfg = make_config(
+        app_dir=str(app_dir),
+        db_path=str(data_dir / "oreno3d.sqlite3"),
+        backup_dir=str(backup_dir),
+    )
+
+    with pytest.raises(system.DeployError, match="symlink"):
+        system.prepare_directories(cfg)
+
+    assert stat.S_IMODE(outside_dir.stat().st_mode) == 0o700
+    assert not (outside_dir / "backups").exists()
+    assert outside_dir.stat().st_ino not in fchown_inodes
+    assert outside_dir.stat().st_ino not in fchmod_inodes
+
+
+def test_prepare_directories_closes_fds_on_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_prepare_env(monkeypatch)
+    open_fds: set[int] = set()
+    real_open = os.open
+    real_close = os.close
+
+    def track_open(path: object, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        fd = real_open(path, flags, mode, dir_fd=dir_fd)  # type: ignore[arg-type]
+        open_fds.add(fd)
+        return fd
+
+    def track_close(fd: int) -> None:
+        open_fds.discard(fd)
+        real_close(fd)
+
+    monkeypatch.setattr(os, "open", track_open)
+    monkeypatch.setattr(os, "close", track_close)
+
+    app_dir = tmp_path / "app"
+    app_dir.mkdir()
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir(mode=0o700)
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    backup_dir = data_dir / "backups"
+    backup_dir.symlink_to(outside_dir)
+    cfg = make_config(
+        app_dir=str(app_dir),
+        db_path=str(data_dir / "oreno3d.sqlite3"),
+        backup_dir=str(backup_dir),
+    )
+
+    with pytest.raises(system.DeployError):
+        system.prepare_directories(cfg)
+    assert open_fds == set()

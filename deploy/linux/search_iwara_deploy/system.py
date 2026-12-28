@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import grp
 import os
 import pwd
 import shlex
+import stat
 import subprocess
 import time
 import urllib.error
@@ -125,17 +128,136 @@ def ensure_service_account(config: DeployConfig) -> None:
         print(f"Created system user {user}")
 
 
+_DIR_OPEN_FLAGS: Final = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+_FILE_OPEN_FLAGS: Final = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+
+
+def _open_child_dir(
+    parent_fd: int,
+    name: str,
+    *,
+    mode: int,
+    allow_root_symlink: bool,
+    display_path: Path,
+) -> int:
+    try:
+        return os.open(name, _DIR_OPEN_FLAGS | os.O_NOFOLLOW, dir_fd=parent_fd)
+    except FileNotFoundError:
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(name, mode, dir_fd=parent_fd)
+        try:
+            return os.open(name, _DIR_OPEN_FLAGS | os.O_NOFOLLOW, dir_fd=parent_fd)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise DeployError(f"refusing to use symlink or non-directory path: {display_path}") from exc
+            raise
+    except OSError as exc:
+        if exc.errno not in (errno.ELOOP, errno.ENOTDIR):
+            raise
+        if allow_root_symlink:
+            st = os.lstat(name, dir_fd=parent_fd)
+            if stat.S_ISLNK(st.st_mode) and st.st_uid == 0 and os.fstat(parent_fd).st_uid == 0:
+                try:
+                    return os.open(name, _DIR_OPEN_FLAGS, dir_fd=parent_fd)
+                except OSError as follow_exc:
+                    raise DeployError(f"cannot traverse symlinked path: {display_path}") from follow_exc
+        raise DeployError(f"refusing to use symlink or non-directory path: {display_path}") from exc
+
+
+def _open_owned_dir(path: Path) -> int:
+    if not path.is_absolute() or len(path.parts) <= 1 or ".." in path.parts:
+        raise DeployError(f"refusing to prepare invalid directory path: {path}")
+    current_fd = os.open("/", _DIR_OPEN_FLAGS)
+    current_path = Path("/")
+    try:
+        components = path.parts[1:]
+        for index, part in enumerate(components):
+            is_final = index == len(components) - 1
+            current_path = current_path / part
+            next_fd = _open_child_dir(
+                current_fd,
+                part,
+                mode=0o750 if is_final else 0o755,
+                allow_root_symlink=not is_final,
+                display_path=current_path,
+            )
+            os.close(current_fd)
+            current_fd = next_fd
+    except BaseException:
+        os.close(current_fd)
+        raise
+    return current_fd
+
+
+def _chown_regular_entry(
+    dir_fd: int,
+    name: str,
+    uid: int,
+    gid: int,
+    *,
+    parent_path: Path,
+    reject_non_regular: bool,
+) -> None:
+    try:
+        fd = os.open(name, _FILE_OPEN_FLAGS, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise DeployError(f"refusing to chown symlink: {parent_path / name}") from exc
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            if reject_non_regular:
+                raise DeployError(f"refusing to chown non-regular file: {parent_path / name}")
+            return
+        os.fchown(fd, uid, gid)
+    finally:
+        os.close(fd)
+
+
 def prepare_directories(config: DeployConfig) -> None:
+    """Create and chown ``data_dir`` and ``backup_dir`` without following symlinks.
+
+    Both ``data_dir`` and ``backup_dir`` must be real directories (not symlinks).
+    """
     uid = pwd.getpwnam(config.service_user).pw_uid
     gid = grp.getgrnam(config.service_group).gr_gid
-    for directory in (Path(config.data_dir), Path(config.backup_dir)):
-        directory.mkdir(parents=True, exist_ok=True)
-        os.chown(directory, uid, gid)
-        directory.chmod(0o750)
-    db = Path(config.db_path)
-    for candidate in (db, Path(f"{db}-wal"), Path(f"{db}-shm"), *Path(config.backup_dir).glob("*")):
-        if candidate.exists():
-            os.chown(candidate, uid, gid)
+    data_dir = Path(config.data_dir)
+    backup_dir = Path(config.backup_dir)
+    db_name = Path(config.db_path).name
+
+    data_dir_fd = _open_owned_dir(data_dir)
+    try:
+        os.fchown(data_dir_fd, uid, gid)
+        os.fchmod(data_dir_fd, 0o750)
+        backup_dir_fd = _open_owned_dir(backup_dir)
+        try:
+            os.fchown(backup_dir_fd, uid, gid)
+            os.fchmod(backup_dir_fd, 0o750)
+            for name in (db_name, f"{db_name}-wal", f"{db_name}-shm"):
+                _chown_regular_entry(
+                    data_dir_fd,
+                    name,
+                    uid,
+                    gid,
+                    parent_path=data_dir,
+                    reject_non_regular=True,
+                )
+            for name in os.listdir(backup_dir_fd):
+                _chown_regular_entry(
+                    backup_dir_fd,
+                    name,
+                    uid,
+                    gid,
+                    parent_path=backup_dir,
+                    reject_non_regular=False,
+                )
+        finally:
+            os.close(backup_dir_fd)
+    finally:
+        os.close(data_dir_fd)
+
     if Path(config.app_dir).stat().st_uid == uid:
         print(
             f"warning: {config.app_dir} is owned by {config.service_user}; the service could modify its "
