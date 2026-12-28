@@ -115,7 +115,7 @@ Non-interactive subcommands:
 
 ```bash
 sudo ./deploy/linux/manage.py status
-sudo ./deploy/linux/manage.py update    # git pull --ff-only -> uv sync -> db migrate -> re-render -> restart
+sudo ./deploy/linux/manage.py update    # git pull --ff-only -> uv sync -> backup -> db migrate -> re-render -> restart (--skip-backup to bypass)
 sudo ./deploy/linux/manage.py backup
 ```
 

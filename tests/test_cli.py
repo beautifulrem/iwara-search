@@ -261,10 +261,17 @@ def test_db_suppress_unsuppress_and_reindex(tmp_path: Path) -> None:
 
     with sync_lock(db_file):
         for subcmd in (
+            ["db", "migrate", "--db-path", str(db_file)],
             ["db", "refresh", "--db-path", str(db_file)],
             ["db", "reindex", "--db-path", str(db_file)],
             ["db", "suppress", "105", "--db-path", str(db_file)],
             ["db", "unsuppress", "102", "--db-path", str(db_file)],
         ):
-            locked_code, _ = invoke(*subcmd)
+            locked_code, locked_out = invoke(*subcmd)
             assert locked_code == cli.EXIT_LOCKED, subcmd
+            assert "another sync is running" in locked_out, subcmd
+
+    # After lock release, db migrate remains idempotent
+    code, out = invoke("db", "migrate", "--db-path", str(db_file))
+    assert code == 0
+    assert "0 migration(s)" in out

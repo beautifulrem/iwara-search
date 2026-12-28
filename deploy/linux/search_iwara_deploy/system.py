@@ -27,6 +27,7 @@ from .config import (
 from .render import (
     BACKUP_SERVICE,
     SYNC_SERVICE,
+    SYNC_TIMER,
     TIMER_UNITS,
     is_catch_all,
     parse_nginx_version,
@@ -290,7 +291,7 @@ def wait_for_health(config: DeployConfig, attempts: int = 15) -> bool:
     return False
 
 
-def apply_install(config: DeployConfig, paths: Paths) -> None:
+def apply_install(config: DeployConfig, paths: Paths, *, skip_backup: bool = False) -> None:
     errors = validate_config(config)
     if errors:
         raise DeployError("invalid configuration:\n  - " + "\n  - ".join(errors))
@@ -302,9 +303,18 @@ def apply_install(config: DeployConfig, paths: Paths) -> None:
     write_env_file(paths.env_file, config)
     write_units(config, paths)
     shell.run(["systemctl", "daemon-reload"])
-    active, _ = shell.systemctl_state(WEB_UNIT)
-    if active in {"active", "activating", "reloading"}:
-        shell.run(["systemctl", "stop", WEB_UNIT])
+    for unit in (SYNC_TIMER, SYNC_SERVICE, WEB_UNIT):
+        active, _ = shell.systemctl_state(unit)
+        if active in {"active", "activating", "reloading"}:
+            shell.run(["systemctl", "stop", unit])
+    if not skip_backup and Path(config.db_path).exists():
+        print("Taking pre-upgrade database backup...")
+        code = backup_now(config)
+        if code != 0:
+            raise DeployError(
+                f"pre-upgrade backup failed (exit {code}); aborting before migration "
+                "(pass --skip-backup to bypass)"
+            )
     migrate_database(config)
     shell.run(["systemctl", "enable", WEB_UNIT, *TIMER_UNITS])
     shell.run(["systemctl", "restart", WEB_UNIT])
@@ -316,8 +326,8 @@ def apply_install(config: DeployConfig, paths: Paths) -> None:
         print(f"warning: /healthz did not answer yet; check `journalctl -u {WEB_UNIT} -e`")
 
 
-def update_deployment(config: DeployConfig, paths: Paths) -> None:
-    """git pull --ff-only -> uv sync -> migrate -> re-render units -> restart."""
+def update_deployment(config: DeployConfig, paths: Paths, *, skip_backup: bool = False) -> None:
+    """git pull --ff-only -> uv sync -> stop units -> backup -> migrate -> re-render units -> restart."""
     app_dir = Path(config.app_dir)
     if (app_dir / ".git").exists():
         owner = pwd.getpwuid(app_dir.stat().st_uid)
@@ -331,7 +341,7 @@ def update_deployment(config: DeployConfig, paths: Paths) -> None:
         )
     else:
         print(f"{app_dir} is not a git checkout; skipping git pull.")
-    apply_install(config, paths)
+    apply_install(config, paths, skip_backup=skip_backup)
 
 
 def backup_now(config: DeployConfig) -> int:

@@ -361,23 +361,24 @@ def db_migrate(db_path: DbPathOption = None) -> None:
     """Create the database or upgrade its schema (idempotent)."""
 
     settings = _settings(db_path=db_path)
-    pre_size = settings.db_path.stat().st_size if settings.db_path.exists() else 0
-    connection = connect(settings.db_path)
-    try:
-        pre_version = current_version(connection)
-        applied = migrate(connection)
-        if applied:
-            if pre_version < 5 <= SCHEMA_VERSION and pre_size >= 16 * _MIB:
-                free = shutil.disk_usage(settings.db_path.parent).free
-                if free >= pre_size + 64 * _MIB:
-                    logger.info(
-                        "compacting upgraded database via VACUUM", extra={"db": str(settings.db_path)}
-                    )
-                    connection.execute("VACUUM")
-            with contextlib.suppress(sqlite3.Error):
-                connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    finally:
-        connection.close()
+    with _cli_write_lock(settings.db_path):
+        pre_size = settings.db_path.stat().st_size if settings.db_path.exists() else 0
+        connection = connect(settings.db_path)
+        try:
+            pre_version = current_version(connection)
+            applied = migrate(connection)
+            if applied:
+                if pre_version < 5 <= SCHEMA_VERSION and pre_size >= 16 * _MIB:
+                    free = shutil.disk_usage(settings.db_path.parent).free
+                    if free >= pre_size + 64 * _MIB:
+                        logger.info(
+                            "compacting upgraded database via VACUUM", extra={"db": str(settings.db_path)}
+                        )
+                        connection.execute("VACUUM")
+                with contextlib.suppress(sqlite3.Error):
+                    connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            connection.close()
     typer.echo(f"schema v{SCHEMA_VERSION} ({applied} migration(s) applied) at {settings.db_path}")
 
 

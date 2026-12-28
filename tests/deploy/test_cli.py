@@ -83,3 +83,23 @@ def test_manage_entry_point_runs_standalone(tmp_path: Path, paths: Paths):
     )
     assert result.returncode == 0, result.stderr
     assert (tmp_path / "o" / "search-iwara-web.service").exists()
+
+
+def test_skip_backup_flag_parsed_and_forwarded(paths: Paths, monkeypatch):  # type: ignore[no-untyped-def]
+    assert parse("update").skip_backup is False
+    assert parse("update", "--skip-backup").skip_backup is True
+    assert parse("install").skip_backup is False
+    assert parse("install", "--skip-backup").skip_backup is True
+
+    cfg.write_env_file(paths.env_file, make_config())
+    calls: list[bool] = []
+    monkeypatch.setattr(cli, "require_root", lambda: None)
+    monkeypatch.setattr(
+        cli.system,
+        "update_deployment",
+        lambda _cfg, _paths, *, skip_backup=False: calls.append(skip_backup),
+    )
+
+    cli.main(["update", "--env-file", str(paths.env_file)])
+    cli.main(["update", "--skip-backup", "--env-file", str(paths.env_file)])
+    assert calls == [False, True]
