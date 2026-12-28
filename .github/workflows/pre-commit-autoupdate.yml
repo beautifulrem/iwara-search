@@ -1,0 +1,68 @@
+name: Pre-commit autoupdate
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+env:
+  UV_FROZEN: "1"
+  PYTHONUNBUFFERED: "1"
+
+# Third-party actions are pinned to commit SHAs (tag in the trailing comment);
+# Dependabot's github-actions ecosystem keeps both up to date.
+
+jobs:
+  autoupdate:
+    name: Update pre-commit hook revisions
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+      - run: uv sync
+      - name: Run pre-commit autoupdate
+        run: uv run pre-commit autoupdate
+      - name: Open or update pull request
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: chore/pre-commit-autoupdate
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- .pre-commit-config.yaml; then
+            echo "No pre-commit hook updates available."
+            exit 0
+          fi
+
+          if git fetch --depth=1 origin "${BRANCH}" 2>/dev/null \
+            && git diff --quiet "origin/${BRANCH}" -- .pre-commit-config.yaml; then
+            echo "Branch ${BRANCH} already contains these pre-commit updates."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "${BRANCH}"
+          git add .pre-commit-config.yaml
+          git commit -m "chore(pre-commit): autoupdate hook revisions"
+          git push --force origin "${BRANCH}"
+
+          open_prs=$(gh pr list --head "${BRANCH}" --state open --json number --jq 'length')
+          if [[ "${open_prs}" -eq 0 ]]; then
+            gh pr create \
+              --base main \
+              --head "${BRANCH}" \
+              --title "chore(pre-commit): autoupdate hook revisions" \
+              --body "Automated \`pre-commit autoupdate\` for remote hook revisions (\`pre-commit-hooks\`, \`shellcheck-py\`)."
+          fi
