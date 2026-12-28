@@ -1598,6 +1598,8 @@
     border: 1px solid var(--border);
     border-radius: var(--radius-lg);
     background: var(--surface-2);
+
+    &[hidden] { display: none; }
   }
   .sheet__foot {
     position: sticky;
@@ -1853,6 +1855,44 @@
     font-size: var(--fs-xs);
 
     &:empty, &[hidden] { display: none; }
+  }
+  .combo__error {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2);
+    padding: var(--space-2) var(--space-3);
+    border-radius: var(--radius-sm);
+    background: var(--negative-soft);
+    color: var(--negative);
+    font-size: var(--fs-xs);
+
+    &[hidden] { display: none; }
+  }
+  .combo__error-text { min-inline-size: 0; }
+  .combo__retry {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-block-size: 1.75rem;
+    padding-inline: var(--space-2);
+    border: 1px solid color-mix(in oklch, var(--negative) 45%, var(--border));
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+    color: var(--negative);
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    transition: background var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast);
+
+    &:hover {
+      background: var(--negative);
+      border-color: var(--negative);
+      color: var(--on-accent);
+    }
+  }
+  @media (pointer: coarse) {
+    .combo__retry { min-block-size: 2.75rem; min-inline-size: 2.75rem; padding-inline: var(--space-3); }
   }
 
   .chips { display: flex; flex-wrap: wrap; gap: var(--space-1); }
@@ -2257,7 +2297,6 @@
   @media (max-width: 39.99rem) {
     .detail__actions .btn { flex: 1 1 100%; }
     .taxonomy__row { grid-template-columns: 4.75rem minmax(0, 1fr); align-items: start; gap: var(--space-2); padding-block: 0.4rem; }
-    .taxonomy:not(.has-search-context) .tax-chip__op { display: none; }
   }
 
   /* ---- rankings directory, search & multi-metric sort ---- */
