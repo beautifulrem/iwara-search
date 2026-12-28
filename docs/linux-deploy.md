@@ -182,17 +182,79 @@ promtool check rules /etc/prometheus/rules/search-iwara-alerts.yml
 
 ## Backups & Restore
 
-`search-iwara-backup.timer` runs daily at `04:00` (`+0`–`30 min` jitter) using SQLite's online backup API, verifies `PRAGMA quick_check` and free disk headroom before writing, and rotates older snapshots.
+`search-iwara-backup.timer` (on `systemd`) and the `backup` service (in Docker Compose) run daily using SQLite's online backup API, verify `PRAGMA quick_check` and free disk headroom before writing, and rotate older snapshots in `<db_dir>/backups` (`/data/backups` in Docker).
 
-Restore procedure on a `systemd` host (for `.sqlite3.gz`; copy directly if uncompressed `.sqlite3`):
+Always stop all services that read or write the database before restoring, stage decompression into a temporary file on the same filesystem, verify both archive and SQLite integrity before touching the live database, and swap atomically with `mv`.
+
+### Restore on a Linux Host (`systemd`)
+
+Stop the web server together with both the timers and any in-flight `sync` or `backup` service runs, stage and verify the backup, then restart the web service and timers:
 
 ```bash
-sudo systemctl stop search-iwara-web.service search-iwara-sync.timer
-sudo sh -c 'gunzip -c /opt/search-iwara/data/backups/<backup-file>.sqlite3.gz > /opt/search-iwara/data/oreno3d.sqlite3'
-sudo chown searchiwara:searchiwara /opt/search-iwara/data/oreno3d.sqlite3
-sudo chmod 0640 /opt/search-iwara/data/oreno3d.sqlite3
-sudo rm -f /opt/search-iwara/data/oreno3d.sqlite3-wal /opt/search-iwara/data/oreno3d.sqlite3-shm
-sudo systemctl start search-iwara-web.service search-iwara-sync.timer
+BACKUP=/opt/search-iwara/data/backups/<backup-file>.sqlite3.gz
+DB=/opt/search-iwara/data/oreno3d.sqlite3
+
+sudo systemctl stop \
+  search-iwara-web.service \
+  search-iwara-sync.timer search-iwara-sync.service \
+  search-iwara-backup.timer search-iwara-backup.service
+
+sudo sh -e -c '
+  set -eu
+  BACKUP=$1
+  DB=$2
+  STAGE="${DB}.restore"
+  trap "rm -f -- \"\$STAGE\"" EXIT
+  gzip -t "$BACKUP"
+  gunzip -c "$BACKUP" > "$STAGE"
+  CHECK=$(sqlite3 "$STAGE" "PRAGMA quick_check;")
+  test "$CHECK" = "ok"
+  chown searchiwara:searchiwara "$STAGE"
+  chmod 0640 "$STAGE"
+  rm -f "${DB}-wal" "${DB}-shm"
+  mv "$STAGE" "$DB"
+' _ "$BACKUP" "$DB"
+
+sudo systemctl start \
+  search-iwara-web.service \
+  search-iwara-sync.timer \
+  search-iwara-backup.timer
+
+curl -fsS http://127.0.0.1:8000/readyz
 ```
+
+- For an uncompressed `.sqlite3` backup, replace the `gzip -t` and `gunzip -c` lines with `cp "$BACKUP" "$STAGE"`.
+- If the `sqlite3` CLI is not installed on the host, replace the `CHECK=...` / `test` lines with `/opt/search-iwara/.venv/bin/python -c "import sqlite3, sys; rows = sqlite3.connect(sys.argv[1]).execute(\"PRAGMA quick_check\").fetchall(); assert rows == [(\"ok\",)], rows" "$STAGE"`.
+
+### Restore with Docker Compose
+
+From the directory containing `compose.yaml`, list available snapshots if needed (`docker compose exec backup ls -la /data/backups`), stop all Compose services, stage and verify the restore inside the `search-iwara-data` volume (`/data`) using a one-off container, and restart the stack:
+
+```bash
+BACKUP=/data/backups/<backup-file>.sqlite3.gz
+
+docker compose stop
+
+docker compose run --rm --no-deps web sh -e -c '
+  set -eu
+  BACKUP=$1
+  DB=/data/oreno3d.sqlite3
+  STAGE="${DB}.restore"
+  trap "rm -f -- \"\$STAGE\"" EXIT
+  gzip -t "$BACKUP"
+  gunzip -c "$BACKUP" > "$STAGE"
+  python -c "import sqlite3, sys; rows = sqlite3.connect(sys.argv[1]).execute(\"PRAGMA quick_check\").fetchall(); assert rows == [(\"ok\",)], rows" "$STAGE"
+  chmod 0640 "$STAGE"
+  rm -f "${DB}-wal" "${DB}-shm"
+  mv "$STAGE" "$DB"
+' _ "$BACKUP"
+
+docker compose up -d
+
+curl -fsS "http://127.0.0.1:${SEARCH_IWARA_PORT:-8000}/readyz"
+```
+
+- The container runs as `searchiwara:searchiwara` (UID/GID `10001`), so files staged inside `/data` keep the expected volume ownership automatically.
+- For an uncompressed `.sqlite3` backup, replace the `gzip -t` and `gunzip -c` lines with `cp "$BACKUP" "$STAGE"`.
 
 For common deployment issues, see [docs/troubleshooting.md](troubleshooting.md).
