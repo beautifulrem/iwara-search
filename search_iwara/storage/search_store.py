@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any, Final
 
 from ..models import (
@@ -16,6 +16,7 @@ from ..models import (
     RankingRow,
     SearchFilters,
     SearchPage,
+    TitleMode,
 )
 from ..utils import clean_text, escape_like, page_count, split_query_tokens
 from .mappers import CARD_COLUMNS, load_cards, load_relations
@@ -26,6 +27,17 @@ MAX_QUERY_TOKENS: Final = 8
 TRIGRAM_MIN_LENGTH: Final = 3
 FACET_SAMPLE_CAP: Final = 2_000
 FACET_ORDER_KINDS: Final[tuple[EntityKind, ...]] = ("characters", "tags", "authors", "origins")
+FTS_HIGH_CARDINALITY_PROBE: Final = 2_000
+FTS_EXISTS_MAX_WINDOW: Final = 720
+
+
+@dataclass(slots=True, frozen=True)
+class _FtsSpec:
+    """Parsed FTS5 query branches, ordered with ``movie_search_short`` first when present."""
+
+    mode: TitleMode
+    branches: tuple[tuple[str, str], ...]
+    token_count: int
 
 
 def _without_disjunctive_any(filters: SearchFilters, kind: EntityKind) -> SearchFilters | None:
@@ -170,14 +182,61 @@ class SearchStore:
         sql = f"m.id {operator} (SELECT rel.movie_id FROM {join_table} rel WHERE rel.{column} IN ({int_ph}))"
         return [sql], internal_ids
 
-    def build_where(self, filters: SearchFilters) -> tuple[str, list[Any]]:
+    def _fts_spec(self, filters: SearchFilters) -> _FtsSpec | None:
+        """Return FTS5 branches when the text query is pure FTS5 (trigram mode), else ``None``."""
+
+        if not self.trigram:
+            return None
+        tokens = split_query_tokens(filters.q)[:MAX_QUERY_TOKENS]
+        if not tokens:
+            return None
+        joiner = " OR " if filters.title_mode == "any" else " AND "
+        long_tokens = [t for t in tokens if len(t) >= TRIGRAM_MIN_LENGTH]
+        short_tokens = [t for t in tokens if len(t) < TRIGRAM_MIN_LENGTH]
+        branches: list[tuple[str, str]] = []
+        if short_tokens:
+            short_match = joiner.join(
+                _fts_phrase(token) if is_cjk(token) else _fts_phrase(token) + "*" for token in short_tokens
+            )
+            branches.append(("movie_search_short", short_match))
+        if long_tokens:
+            long_match = joiner.join(_fts_phrase(token) for token in long_tokens)
+            branches.append(("movie_search", long_match))
+        return _FtsSpec(mode=filters.title_mode, branches=tuple(branches), token_count=len(tokens))
+
+    def _fts_probe_count(self, table: str, match_expr: str, limit: int) -> int:
+        return int(
+            self.conn.execute(
+                f"SELECT COUNT(*) FROM (SELECT 1 FROM {table} WHERE {table} MATCH ? LIMIT ?)",
+                (match_expr, limit),
+            ).fetchone()[0]
+        )
+
+    def _fts_is_high_cardinality(self, fts: _FtsSpec) -> bool:
+        if fts.mode == "all" and fts.token_count > 1:
+            return False
+        for table, match_expr in fts.branches:
+            if (
+                self._fts_probe_count(table, match_expr, FTS_HIGH_CARDINALITY_PROBE)
+                >= FTS_HIGH_CARDINALITY_PROBE
+            ):
+                return True
+        return False
+
+    @staticmethod
+    def _fts_exists_clause(fts: _FtsSpec) -> tuple[str, list[Any]]:
+        joiner = " OR " if fts.mode == "any" else " AND "
+        parts = [
+            f"EXISTS (SELECT 1 FROM {table} WHERE {table} MATCH ? AND rowid = m.id)"
+            for table, _ in fts.branches
+        ]
+        params: list[Any] = [match_expr for _, match_expr in fts.branches]
+        return "(" + joiner.join(parts) + ")", params
+
+    def _build_non_text_where(self, filters: SearchFilters) -> tuple[list[str], list[Any], bool]:
         clauses = ["m.status = 'active'"]
         params: list[Any] = []
-
-        text_clause, text_params = self._text_clause(filters)
-        if text_clause:
-            clauses.append(text_clause)
-            params.extend(text_params)
+        has_selective_driver = False
 
         for field_name, kind, mode in ENTITY_FILTERS:
             ids: list[int] = getattr(filters, field_name)
@@ -185,6 +244,8 @@ class SearchStore:
                 extra_clauses, extra_params = self._entity_clause(kind, mode, ids)
                 clauses.extend(extra_clauses)
                 params.extend(extra_params)
+                if mode != "not" and any(c == "0" or c.startswith("m.id IN (") for c in extra_clauses):
+                    has_selective_driver = True
 
         if filters.published_from:
             clauses.append("m.published_at >= ?")
@@ -202,6 +263,17 @@ class SearchStore:
             if high is not None:
                 clauses.append(f"COALESCE(m.{column}, 0) <= ?")
                 params.append(high)
+        return clauses, params, has_selective_driver
+
+    def build_where(self, filters: SearchFilters) -> tuple[str, list[Any]]:
+        non_text_clauses, non_text_params, _ = self._build_non_text_where(filters)
+        text_clause, text_params = self._text_clause(filters)
+        if text_clause:
+            clauses = [non_text_clauses[0], text_clause, *non_text_clauses[1:]]
+            params = [*text_params, *non_text_params]
+        else:
+            clauses = non_text_clauses
+            params = non_text_params
         return " AND ".join(clauses), params
 
     def _fetch_page_ids(
@@ -234,51 +306,150 @@ class SearchStore:
         capped = raw_total > max_results
         return min(raw_total, max_results), capped
 
+    def _fts_stream_count(
+        self,
+        table: str,
+        match_expr: str,
+        non_text_where: str,
+        non_text_params: list[Any],
+        *,
+        limit: int,
+    ) -> int:
+        return int(
+            self.conn.execute(
+                f"""
+                SELECT COUNT(*) FROM (
+                    SELECT 1
+                    FROM {table} f
+                    CROSS JOIN movies m ON m.id = f.rowid
+                    WHERE f.{table} MATCH ? AND {non_text_where}
+                    LIMIT ?
+                )
+                """,
+                [match_expr, *non_text_params, limit],
+            ).fetchone()[0]
+        )
+
+    def _bounded_count_fts(
+        self,
+        fts: _FtsSpec,
+        non_text_where: str,
+        non_text_params: list[Any],
+        *,
+        max_results: int,
+    ) -> tuple[int, bool]:
+        limit = max_results + 1
+        if len(fts.branches) == 1:
+            table, match_expr = fts.branches[0]
+            raw_total = self._fts_stream_count(
+                table, match_expr, non_text_where, non_text_params, limit=limit
+            )
+            return min(raw_total, max_results), raw_total > max_results
+
+        (short_table, short_match), (long_table, long_match) = fts.branches
+        c1 = self._fts_stream_count(short_table, short_match, non_text_where, non_text_params, limit=limit)
+        if c1 > max_results:
+            return max_results, True
+        c2 = self._fts_stream_count(long_table, long_match, non_text_where, non_text_params, limit=limit)
+        if c2 > max_results:
+            return max_results, True
+        if c1 == 0:
+            return c2, False
+        if c2 == 0:
+            return c1, False
+        c_extra = int(
+            self.conn.execute(
+                f"""
+                SELECT COUNT(*) FROM (
+                    SELECT 1
+                    FROM {long_table} f
+                    CROSS JOIN movies m ON m.id = f.rowid
+                    WHERE f.{long_table} MATCH ?
+                      AND NOT EXISTS (
+                          SELECT 1 FROM {short_table} s
+                          WHERE s.{short_table} MATCH ? AND s.rowid = f.rowid
+                      )
+                      AND {non_text_where}
+                    LIMIT ?
+                )
+                """,
+                [long_match, short_match, *non_text_params, limit - c1],
+            ).fetchone()[0]
+        )
+        raw_total = c1 + c_extra
+        return min(raw_total, max_results), raw_total > max_results
+
+    def _hydrate_cards(self, page_ids: list[int]) -> list[MovieCard]:
+        if not page_ids:
+            return []
+        id_ph = ", ".join("?" * len(page_ids))
+        fetched = {
+            int(r["id"]): r
+            for r in self.conn.execute(
+                f"""
+                SELECT {CARD_COLUMNS}
+                FROM movies m LEFT JOIN authors a ON a.id = m.author_id
+                WHERE m.id IN ({id_ph})
+                """,
+                page_ids,
+            ).fetchall()
+        }
+        rows = [fetched[mid] for mid in page_ids if mid in fetched]
+        return load_cards(self.conn, rows, with_tags=True)
+
     def search(self, filters: SearchFilters, *, page: int, page_size: int, max_results: int) -> SearchPage:
         """One page of results. Counting stops at ``max_results`` and is skipped when page 1 < page_size."""
 
-        where_sql, params = self.build_where(filters)
+        non_text_clauses, non_text_params, has_selective_driver = self._build_non_text_where(filters)
+        non_text_where = " AND ".join(non_text_clauses)
+        text_clause, text_params = self._text_clause(filters)
+        if text_clause:
+            where_sql = " AND ".join([non_text_clauses[0], text_clause, *non_text_clauses[1:]])
+            params = [*text_params, *non_text_params]
+        else:
+            where_sql = non_text_where
+            params = non_text_params
+
+        fts = self._fts_spec(filters) if not has_selective_driver else None
         sort_sql = SORT_CLAUSES[filters.sort]
         requested_page = max(page, 1)
 
+        def page_where(target_page: int) -> tuple[str, list[Any]]:
+            if fts is None or target_page * page_size > FTS_EXISTS_MAX_WINDOW:
+                return where_sql, params
+            if not self._fts_is_high_cardinality(fts):
+                return where_sql, params
+            exists_clause, exists_params = self._fts_exists_clause(fts)
+            exists_where = " AND ".join([non_text_clauses[0], exists_clause, *non_text_clauses[1:]])
+            return exists_where, [*exists_params, *non_text_params]
+
+        def count_matches() -> tuple[int, bool]:
+            if fts is None or (len(fts.branches) == 2 and fts.mode == "all"):
+                return self._bounded_count(where_sql, params, max_results=max_results)
+            return self._bounded_count_fts(fts, non_text_where, non_text_params, max_results=max_results)
+
         if requested_page == 1 and params:
-            page_ids = self._fetch_page_ids(where_sql, params, sort_sql=sort_sql, page=1, page_size=page_size)
+            p_where, p_params = page_where(1)
+            page_ids = self._fetch_page_ids(p_where, p_params, sort_sql=sort_sql, page=1, page_size=page_size)
             if len(page_ids) < page_size and len(page_ids) <= max_results:
-                total = len(page_ids)
-                capped = False
-                pages = 1
-                actual_page = 1
+                total, capped, pages, actual_page = len(page_ids), False, 1, 1
             else:
-                total, capped = self._bounded_count(where_sql, params, max_results=max_results)
+                total, capped = count_matches()
                 pages = page_count(total, page_size)
                 actual_page = 1
                 if len(page_ids) > total:
                     page_ids = page_ids[:total]
         else:
-            total, capped = self._bounded_count(where_sql, params, max_results=max_results)
+            total, capped = count_matches()
             pages = page_count(total, page_size)
             actual_page = min(requested_page, pages)
+            p_where, p_params = page_where(actual_page)
             page_ids = self._fetch_page_ids(
-                where_sql, params, sort_sql=sort_sql, page=actual_page, page_size=page_size
+                p_where, p_params, sort_sql=sort_sql, page=actual_page, page_size=page_size
             )
 
-        rows: list[sqlite3.Row] = []
-        if page_ids:
-            id_ph = ", ".join("?" * len(page_ids))
-            fetched = {
-                int(r["id"]): r
-                for r in self.conn.execute(
-                    f"""
-                    SELECT {CARD_COLUMNS}
-                    FROM movies m LEFT JOIN authors a ON a.id = m.author_id
-                    WHERE m.id IN ({id_ph})
-                    """,
-                    page_ids,
-                ).fetchall()
-            }
-            rows = [fetched[mid] for mid in page_ids if mid in fetched]
         return SearchPage(
-            items=load_cards(self.conn, rows, with_tags=True),
+            items=self._hydrate_cards(page_ids),
             total=total,
             total_is_capped=capped,
             page=actual_page,
