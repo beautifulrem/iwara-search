@@ -906,3 +906,138 @@ def test_replay_defers_failed_details_to_the_retry_queue(store: CrawlStore):
     assert healed.page_calls == [1, 2, 4, 5]
     assert sorted(healed.detail_calls) == [10, 13, 14, 15]
     assert {row[0] for row in store.conn.execute("SELECT entity_id FROM crawl_errors")} == {"11", "12"}
+
+
+def test_sync_latest_replay_persists_deferred_overlap_when_max_pages_exhausted(store: CrawlStore):
+    # 1. Page 4 ([15, 14, 13]) fails during initial sync latest.
+    initial_ids = list(range(24, 0, -1))
+    latest(store, FakeClient(initial_ids, failing_pages={4}), stable_page_limit=2)
+    assert {15, 14, 13}.isdisjoint(detailed_ids(store))
+
+    # 2. Two uploads shift missing IDs 14 and 13 onto page 5; an intermediate run ingests the uploads
+    # while page 4 is still in backoff.
+    shifted_ids = [101, 100, *initial_ids]
+    store.conn.execute(
+        "UPDATE crawl_errors SET next_retry_at = '2099-01-01T00:00:00+00:00' WHERE entity_type = 'listing'"
+    )
+    latest(store, FakeClient(shifted_ids), stable_page_limit=2)
+    assert {101, 100} <= detailed_ids(store)
+    assert {15, 14, 13}.isdisjoint(detailed_ids(store))
+
+    # 3. With stable_page_limit=2 and max_pages=3, the capped run fetches [1, 2, 4], clears listing:4,
+    # and persists deferred overlap page 5 instead of discarding it.
+    store.conn.execute(
+        "UPDATE crawl_errors SET next_retry_at = '2000-01-01T00:00:00+00:00' WHERE entity_type = 'listing'"
+    )
+    capped_client = FakeClient(shifted_ids)
+    capped_summary = latest(store, capped_client, stable_page_limit=2, max_pages=3)
+    assert capped_summary.clean
+    assert capped_client.page_calls == [1, 2, 4]
+    assert 15 in detailed_ids(store)
+    assert {14, 13}.isdisjoint(detailed_ids(store))
+    assert (
+        store.conn.execute(
+            "SELECT COUNT(*) FROM crawl_errors WHERE entity_type = 'listing' AND entity_id = '4'"
+        ).fetchone()[0]
+        == 0
+    )
+
+    # 4. Another capped run that cannot spare a replay page keeps deferred overlap page 5 persisted.
+    tight_client = FakeClient(shifted_ids)
+    tight_summary = latest(store, tight_client, stable_page_limit=2, max_pages=2)
+    assert tight_summary.clean
+    assert tight_client.page_calls == [1, 2]
+    assert {14, 13}.isdisjoint(detailed_ids(store))
+
+    # 5. The next uncapped run fetches [1, 2, 5] (no cascade to page 6) and recovers 14 and 13.
+    uncapped_client = FakeClient(shifted_ids)
+    uncapped_summary = latest(store, uncapped_client, stable_page_limit=2)
+    assert uncapped_summary.clean
+    assert uncapped_client.page_calls == [1, 2, 5]
+    assert {15, 14, 13} <= detailed_ids(store)
+
+    # 6. A subsequent uncapped run is clean and fetches only [1, 2].
+    followup_client = FakeClient(shifted_ids)
+    followup_summary = latest(store, followup_client, stable_page_limit=2)
+    assert followup_summary.clean
+    assert followup_client.page_calls == [1, 2]
+
+    # 7. Deferred overlap still respects retry eligibility when a neighbor has a backed-off error.
+    with store.transaction():
+        store.set_state("sync_latest_replay_overlap_pages", "5")
+        store.log_error(
+            entity_type="listing",
+            entity_id="5",
+            operation="list",
+            url="https://oreno3d.com/?page=5",
+            error=RetriesExhaustedError("u", 3, "HTTP 503"),
+        )
+    store.conn.execute(
+        "UPDATE crawl_errors SET next_retry_at = '2099-01-01T00:00:00+00:00' "
+        "WHERE entity_type = 'listing' AND entity_id = '5'"
+    )
+    gated_client = FakeClient(shifted_ids)
+    gated_summary = latest(store, gated_client, stable_page_limit=2)
+    assert gated_summary.clean
+    assert gated_client.page_calls == [1, 2]
+
+
+def test_sync_latest_replay_recovers_relisted_missing_movie_after_abort(store: CrawlStore):
+    ids = list(range(24, 0, -1))  # 8 pages of 3; page 4 = [15, 14, 13], page 5 = [12, 11, 10]
+    options = SyncOptions(detail_workers=1, list_prefetch_pages=2, commit_every=2, detail_max_attempts=2)
+
+    # Seed catalog where movie 14 was previously marked missing (e.g. RemoteUnavailableError).
+    asyncio.run(
+        SyncService(
+            store,
+            FakeClient(ids, failing_details={14: RemoteUnavailableError("u", 451)}),
+            options,
+        ).sync_full()
+    )
+    assert (
+        store.conn.execute("SELECT status FROM movies WHERE source_site_id = 14").fetchone()[0] == "missing"
+    )
+    assert store.conn.execute("SELECT COUNT(*) FROM crawl_errors").fetchone()[0] == 0
+
+    # Mark page 4 as due for replay. During replay, page 4 re-lists movie 14 and clears listing:4,
+    # then overlap page 5 raises ParserDriftError while detail workers are blocked.
+    with store.transaction():
+        store.log_error(
+            entity_type="listing",
+            entity_id="4",
+            operation="list",
+            url="https://oreno3d.com/?page=4",
+            error=RetriesExhaustedError("u", 3, "HTTP 503"),
+        )
+    store.conn.execute(
+        "UPDATE crawl_errors SET next_retry_at = '2000-01-01T00:00:00+00:00' "
+        "WHERE entity_type = 'listing' AND entity_id = '4'"
+    )
+
+    class AbortAfterPage4Client(FakeClient):
+        async def fetch_listing_page(self, page: int) -> ListingPage:
+            if page == 5:
+                return ListingPage(page, self.last_page, [])  # triggers ParserDriftError
+            return await super().fetch_listing_page(page)
+
+        async def fetch_movie_detail(self, source_site_id: int) -> MovieDetail:
+            await asyncio.sleep(3600)
+            return await super().fetch_movie_detail(source_site_id)
+
+    with pytest.raises(SyncAbortedError, match="parser drift"):
+        asyncio.run(SyncService(store, AbortAfterPage4Client(ids), options).sync_latest(stable_page_limit=2))
+    assert runs(store)[-1] == ("latest", "failed")
+    assert (
+        store.conn.execute("SELECT status FROM movies WHERE source_site_id = 14").fetchone()[0] == "missing"
+    )
+
+    # Next clean sync latest stops after [1, 2], yet pending_detail_ids recovers re-listed movie 14 to active.
+    recovery_client = FakeClient(ids)
+    recovery_summary = asyncio.run(
+        SyncService(store, recovery_client, options).sync_latest(stable_page_limit=2)
+    )
+    assert recovery_summary.clean
+    assert recovery_client.page_calls == [1, 2]
+    assert recovery_client.detail_calls == [14]
+    assert store.conn.execute("SELECT status FROM movies WHERE source_site_id = 14").fetchone()[0] == "active"
+    assert 14 in detailed_ids(store)

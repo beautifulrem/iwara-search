@@ -287,27 +287,59 @@ def test_pending_detail_ids_respects_errors_suppression_and_limit(store: CrawlSt
     assert store.pending_detail_ids(limit=1) == [10]
     assert store.pending_detail_ids(limit=0) == []
 
+    # Re-listing a previously missing movie resets detail_fetched_at (keeping status='missing')
+    # so pending_detail_ids picks it up if detail processing is interrupted, until marked missing again.
+    with store.transaction():
+        store.upsert_movie_list_item(
+            MovieListItem(15, "https://oreno3d.com/movies/15", "t15", None, None, None, None)
+        )
+        store.conn.execute(
+            "UPDATE movies SET list_seen_at = '2026-01-01T00:10:00+00:00' WHERE source_site_id = 15"
+        )
+    assert store.conn.execute(
+        "SELECT status, detail_fetched_at FROM movies WHERE source_site_id = 15"
+    ).fetchone()[:2] == ("missing", None)
+    assert store.pending_detail_ids(limit=10) == [10, 11, 15]
+    with store.transaction():
+        store.mark_movie_missing(15, "https://oreno3d.com/movies/15")
+    assert store.pending_detail_ids(limit=10) == [10, 11]
+
     plan = " ".join(
         row["detail"]
         for row in store.conn.execute(
             """
             EXPLAIN QUERY PLAN
-            SELECT m.source_site_id
-            FROM movies m
-            WHERE m.status = 'active'
-              AND m.detail_fetched_at IS NULL
-              AND NOT EXISTS (
-                  SELECT 1 FROM crawl_errors ce
-                  WHERE ce.entity_type = 'movie'
-                    AND ce.operation = 'detail'
-                    AND ce.entity_id = CAST(m.source_site_id AS TEXT)
-              )
-            ORDER BY m.list_seen_at ASC, m.source_site_id ASC
+            SELECT source_site_id
+            FROM (
+                SELECT m.source_site_id, m.list_seen_at
+                FROM movies m
+                WHERE m.status = 'active'
+                  AND m.detail_fetched_at IS NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM crawl_errors ce
+                      WHERE ce.entity_type = 'movie'
+                        AND ce.operation = 'detail'
+                        AND ce.entity_id = CAST(m.source_site_id AS TEXT)
+                  )
+                UNION ALL
+                SELECT m.source_site_id, m.list_seen_at
+                FROM movies m
+                WHERE m.status = 'missing'
+                  AND m.detail_fetched_at IS NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM crawl_errors ce
+                      WHERE ce.entity_type = 'movie'
+                        AND ce.operation = 'detail'
+                        AND ce.entity_id = CAST(m.source_site_id AS TEXT)
+                  )
+            )
+            ORDER BY list_seen_at ASC, source_site_id ASC
             LIMIT 10
             """
         ).fetchall()
     )
     assert "idx_movies_detail_fetched" in plan
+    assert "SCAN m" not in plan
 
 
 def test_stale_detail_selection(store: CrawlStore):

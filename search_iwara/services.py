@@ -25,7 +25,7 @@ from .crawler import CrawlerError, RemoteNotFoundError, RemoteUnavailableError, 
 from .models import CrawlerStats, ListingPage, MovieDetail
 from .parsers import ParserDriftError
 from .storage import CrawlStore
-from .utils import utc_now
+from .utils import ASCII_DIGITS_RE, utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +35,7 @@ STATE_FULL_COMPLETED = "sync_full_last_completed_page"
 STATE_FULL_ROUND_STARTED = "sync_full_round_started_at"  # when the current full round began at page 1
 MAX_RESUME_BACKTRACK_PAGES = 50
 STATE_LATEST_CHECKED = "sync_latest_last_checked_page"
+STATE_LATEST_REPLAY_OVERLAP = "sync_latest_replay_overlap_pages"
 MAX_CONSECUTIVE_PAGE_FAILURES = 3
 
 
@@ -550,6 +551,38 @@ class SyncService:
                 )
             )
 
+    def _load_deferred_replay_overlap(self) -> list[int]:
+        raw = self.store.get_state(STATE_LATEST_REPLAY_OVERLAP)
+        if not raw:
+            return []
+        pages = {int(part) for part in raw.split(",") if ASCII_DIGITS_RE.fullmatch(part) and int(part) >= 1}
+        return sorted(pages)
+
+    def _save_deferred_replay_overlap(self, pages: list[int]) -> None:
+        with self.store.transaction():
+            self.store.set_state(STATE_LATEST_REPLAY_OVERLAP, ",".join(str(page) for page in pages))
+
+    def _queue_replay_overlap(
+        self,
+        pending: deque[tuple[int, bool]],
+        page: int,
+        *,
+        known_last_page: int | None,
+        visited_pages: set[int],
+        due_set: set[int],
+        ineligible_pages: set[int],
+    ) -> None:
+        if known_last_page is None:
+            return
+        for offset in range(self.options.listing_replay_overlap_pages, 0, -1):
+            neighbor = page + offset
+            if (
+                neighbor <= known_last_page
+                and neighbor not in visited_pages
+                and neighbor not in ineligible_pages
+            ):
+                pending.appendleft((neighbor, neighbor in due_set))
+
     async def _replay_failed_listing_pages(
         self,
         summary: SyncSummary,
@@ -562,39 +595,53 @@ class SyncService:
         progress: SyncProgress | None,
     ) -> None:
         due_pages = self.store.retryable_failed_listing_pages(max_attempts=self.options.detail_max_attempts)
-        if not due_pages:
+        deferred_overlap = self._load_deferred_replay_overlap()
+        if not due_pages and not deferred_overlap:
             return
         due_set = set(due_pages)
         ineligible_pages = self.store.failed_listing_pages() - due_set
         pending: deque[tuple[int, bool]] = deque((page, True) for page in due_pages)
-        while pending:
-            if consecutive_failures >= MAX_CONSECUTIVE_PAGE_FAILURES:
-                break
-            if max_pages is not None and summary.pages_checked >= max_pages:
-                break
-            page, expand_overlap = pending.popleft()
-            if page in visited_pages:
-                continue
-            if known_last_page is not None and page > known_last_page:
-                continue
-            succeeded, known_last_page, consecutive_failures = await self._fetch_replay_page(
-                page,
-                summary=summary,
-                pipeline=pipeline,
-                visited_pages=visited_pages,
-                known_last_page=known_last_page,
-                consecutive_failures=consecutive_failures,
-                progress=progress,
+        pending.extend((page, False) for page in deferred_overlap if page not in due_set | ineligible_pages)
+        try:
+            while pending:
+                if consecutive_failures >= MAX_CONSECUTIVE_PAGE_FAILURES:
+                    break
+                if max_pages is not None and summary.pages_checked >= max_pages:
+                    break
+                page, expand_overlap = pending.popleft()
+                if page in visited_pages or (known_last_page is not None and page > known_last_page):
+                    continue
+                succeeded, known_last_page, consecutive_failures = await self._fetch_replay_page(
+                    page,
+                    summary=summary,
+                    pipeline=pipeline,
+                    visited_pages=visited_pages,
+                    known_last_page=known_last_page,
+                    consecutive_failures=consecutive_failures,
+                    progress=progress,
+                )
+                if succeeded and expand_overlap:
+                    self._queue_replay_overlap(
+                        pending,
+                        page,
+                        known_last_page=known_last_page,
+                        visited_pages=visited_pages,
+                        due_set=due_set,
+                        ineligible_pages=ineligible_pages,
+                    )
+        finally:
+            remaining_overlap = sorted(
+                {
+                    page
+                    for page, expand_overlap in pending
+                    if not expand_overlap
+                    and page not in visited_pages
+                    and page not in ineligible_pages
+                    and (known_last_page is None or page <= known_last_page)
+                }
             )
-            if succeeded and expand_overlap and known_last_page is not None:
-                for offset in range(self.options.listing_replay_overlap_pages, 0, -1):
-                    neighbor = page + offset
-                    if (
-                        neighbor <= known_last_page
-                        and neighbor not in visited_pages
-                        and neighbor not in ineligible_pages
-                    ):
-                        pending.appendleft((neighbor, neighbor in due_set))
+            if remaining_overlap != deferred_overlap:
+                self._save_deferred_replay_overlap(remaining_overlap)
 
     async def _fetch_replay_page(
         self,
