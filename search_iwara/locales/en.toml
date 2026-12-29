@@ -132,6 +132,8 @@
 
 "combo.loading" = "Searching…"
 "combo.empty" = "No matches"
+"combo.error" = "Couldn't load suggestions"
+"combo.retry" = "Retry"
 "combo.results#one" = "{n} suggestion, use the up and down arrows to choose"
 "combo.results#other" = "{n} suggestions, use the up and down arrows to choose"
 "combo.added" = "Added {name}"

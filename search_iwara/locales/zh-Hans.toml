@@ -132,6 +132,8 @@
 
 "combo.loading" = "正在搜索…"
 "combo.empty" = "没有匹配项"
+"combo.error" = "无法加载建议"
+"combo.retry" = "重试"
 "combo.results#one" = "{n} 条建议，使用上下方向键选择"
 "combo.results#other" = "{n} 条建议，使用上下方向键选择"
 "combo.added" = "已添加 {name}"
