@@ -162,14 +162,17 @@ def test_sync_loop_forwards_sigterm_to_running_child(tmp_path: Path):
 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
+    ready = tmp_path / "child_ready"
     term_flag = tmp_path / "child_got_term"
     fake_cli = bin_dir / "search-iwara"
     fake_cli.write_text(
         "#!/bin/sh\n"
         'if [ "$1" = "--version" ]; then echo 0.2.2; exit 0; fi\n'
-        f"trap 'touch \"{term_flag}\"; exit 143' TERM INT\n"
         "sleep 30 &\n"
-        "wait $!\n",
+        "sleeper=$!\n"
+        'trap \'kill "$sleeper"; wait "$sleeper"; touch "$TERM_FLAG"; exit 143\' TERM INT\n'
+        'touch "$READY_FLAG"\n'
+        'wait "$sleeper"\n',
         encoding="utf-8",
     )
     fake_cli.chmod(0o755)
@@ -179,17 +182,17 @@ def test_sync_loop_forwards_sigterm_to_running_child(tmp_path: Path):
             **os.environ,
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "SYNC_DRIFT_MARKER": str(tmp_path / ".drift"),
+            "SYNC_INITIAL_DELAY_SECONDS": "0",
+            "READY_FLAG": str(ready),
+            "TERM_FLAG": str(term_flag),
         },
     )
     try:
-        for _ in range(30):
-            # Wait until child sleep is spawned
-            children = subprocess.run(
-                ["ps", "--ppid", str(proc.pid), "-o", "pid="], capture_output=True, text=True, check=False
-            ).stdout.strip()
-            if children:
-                break
-            time.sleep(0.05)
+        # A child PID may still be the --version probe or a shell that has not installed its trap.
+        deadline = time.monotonic() + 5
+        while not ready.exists() and proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert ready.exists(), "sync child did not install its signal handler"
         proc.send_signal(signal.SIGTERM)
         code = proc.wait(timeout=3)
         assert code == 0
