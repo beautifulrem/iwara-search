@@ -72,20 +72,24 @@ def connect(db_path: Path, *, readonly: bool = False) -> sqlite3.Connection:
     elif not db_path.exists():
         raise StorageError(f"database {db_path} does not exist; run `search-iwara db migrate` first")
     connection = sqlite3.connect(db_path, timeout=10.0, isolation_level=None, check_same_thread=False)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys = ON")
-    connection.execute("PRAGMA busy_timeout = 10000")
-    connection.execute("PRAGMA temp_store = MEMORY")
-    # Page cache per connection: 32 MB for the writer, 8 MB for each read-only web thread
-    # (the pages themselves are shared through mmap, so small per-thread caches suffice).
-    connection.execute(f"PRAGMA cache_size = {-8000 if readonly else -32000}")
-    connection.execute(f"PRAGMA mmap_size = {default_mmap_bytes()}")
-    if readonly:
-        connection.execute("PRAGMA query_only = ON")
-    else:
-        connection.execute("PRAGMA journal_mode = WAL")
-        connection.execute("PRAGMA synchronous = NORMAL")
-        connection.execute(f"PRAGMA journal_size_limit = {WAL_JOURNAL_SIZE_LIMIT_BYTES}")
+    try:
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("PRAGMA busy_timeout = 10000")
+        connection.execute("PRAGMA temp_store = MEMORY")
+        # Page cache per connection: 32 MB for the writer, 8 MB for each read-only web thread
+        # (the pages themselves are shared through mmap, so small per-thread caches suffice).
+        connection.execute(f"PRAGMA cache_size = {-8000 if readonly else -32000}")
+        connection.execute(f"PRAGMA mmap_size = {default_mmap_bytes()}")
+        if readonly:
+            connection.execute("PRAGMA query_only = ON")
+        else:
+            connection.execute("PRAGMA journal_mode = WAL")
+            connection.execute("PRAGMA synchronous = NORMAL")
+            connection.execute(f"PRAGMA journal_size_limit = {WAL_JOURNAL_SIZE_LIMIT_BYTES}")
+    except BaseException:
+        connection.close()
+        raise
     return connection
 
 

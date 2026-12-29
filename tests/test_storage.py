@@ -885,3 +885,19 @@ def test_facets_and_rankings_shared_mapper_defaults_and_pagination(store: CrawlS
     assert page1 == all_authors[:2]
     assert page2 == all_authors[2:]
     assert rankings.top("authors", limit=10, sort="movies")[0].source_id == 10
+
+
+@pytest.mark.parametrize("readonly", [True, False])
+def test_connect_closes_handle_on_pragma_failure(tmp_path: Path, readonly: bool) -> None:
+    from unittest.mock import patch
+
+    db = tmp_path / "invalid.sqlite3"
+    db.write_bytes(b"not a sqlite database")
+    opened = sqlite3.connect(db)
+    try:
+        with patch("sqlite3.connect", return_value=opened), pytest.raises(sqlite3.DatabaseError):
+            connect(db, readonly=readonly)
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            opened.execute("SELECT 1")
+    finally:
+        opened.close()

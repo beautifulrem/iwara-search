@@ -115,9 +115,13 @@ Non-interactive subcommands:
 
 ```bash
 sudo ./deploy/linux/manage.py status
-sudo ./deploy/linux/manage.py update    # git pull --ff-only -> uv sync -> backup -> db migrate -> re-render -> restart (--skip-backup to bypass)
+sudo ./deploy/linux/manage.py update
 sudo ./deploy/linux/manage.py backup
 ```
+
+When an existing database is present, `install` and `update` pause scheduled jobs and take a verified backup before replacing the configuration, stopping the web service and migrating. Use `--skip-backup` only if you have already verified a suitable snapshot. Stop any manually launched sync or backup jobs before upgrading.
+
+If the backup fails, the old web process keeps serving and the installer restarts only timers it stopped. Fix the backup error and retry the update before restarting the web service. The systemd sync job uses `--no-migrate` and refuses to run on a missing or incompatible schema. The web unit and manual sync commands can migrate the database at startup.
 
 ### Deployment Environment Variables
 
