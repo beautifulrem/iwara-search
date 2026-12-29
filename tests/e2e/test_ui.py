@@ -1008,6 +1008,7 @@ def test_combobox_retyping_immediately_invalidates_suggestions(page: Page, app_u
 
 def test_filter_sheet_cancel_after_history_back(page: Page, app_url: str) -> None:
     goto(page, app_url + "/?lang=en&min_views=123")
+    previous_url = page.url
     opener = page.locator('[data-dialog-open="filters"]').first
     dialog = page.locator("dialog#filters")
     minimum = page.locator("#filter-min_views")
@@ -1017,7 +1018,9 @@ def test_filter_sheet_cancel_after_history_back(page: Page, app_url: str) -> Non
     page.wait_for_url("**min_views=456**")
     wait_ready(page)
 
-    page.go_back()
+    # Restoring a cached page need not fire another load event.
+    page.evaluate("history.back()")
+    expect(page).to_have_url(previous_url)
     wait_ready(page)
     # A cached page can restore its open dialog, while a reload starts with it closed.
     if not dialog.is_visible():

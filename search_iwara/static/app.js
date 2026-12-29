@@ -672,7 +672,7 @@ function initCombobox(container) {
     handles.push({
       snapshot: () => ({
         selected: [...selected.entries()],
-        pending: input.value,
+        pending: input.defaultValue,
       }),
       clear: () => restore({ selected: [], pending: "" }),
       restore,
@@ -801,11 +801,13 @@ function initFilterForms() {
     const rangeInputs = [...form.querySelectorAll("fieldset.range input")].filter(
       /** @returns {el is HTMLInputElement} */ (el) => el instanceof HTMLInputElement,
     );
-    const rangeSnaps = rangeInputs.map((input) => ({ input, value: input.value }));
+    // Firefox may restore submitted control values from session history before
+    // this script runs. The markup still holds the filters for the current URL.
+    const rangeSnaps = rangeInputs.map((input) => ({ input, value: input.defaultValue }));
     const titleModeRadios = [...form.querySelectorAll('input[name="title_mode"]')].filter(
       /** @returns {el is HTMLInputElement} */ (el) => el instanceof HTMLInputElement,
     );
-    const initialTitleMode = titleModeRadios.find((radio) => radio.checked)?.value ?? "all";
+    const initialTitleMode = titleModeRadios.find((radio) => radio.defaultChecked)?.value ?? "all";
     const groupSnaps = [...form.querySelectorAll("details[data-fgroup]")].filter(
       /** @returns {el is HTMLDetailsElement} */ (el) => el instanceof HTMLDetailsElement,
     ).map((details) => ({ details, open: details.open }));
