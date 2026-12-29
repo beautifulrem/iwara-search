@@ -28,6 +28,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -234,12 +235,15 @@ def _build_runtime_env(venv_dir: Path, *, home_dir: Path, xdg_data_dir: Path) ->
     env = {
         key: value
         for key, value in os.environ.items()
-        if key not in {"PYTHONPATH", "VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", "UV_FROZEN"}
-        and not key.startswith("SEARCH_IWARA_")
+        # Settings also accepts unprefixed DB_PATH and case-insensitive aliases.
+        if key.upper() in {"PATH", "SYSTEMROOT", "LANG", "LC_ALL", "TMPDIR", "TMP", "TEMP"}
     }
     env["HOME"] = str(home_dir)
     env["XDG_DATA_HOME"] = str(xdg_data_dir)
     env["PYTHONUNBUFFERED"] = "1"
+    if not sys.platform.startswith("linux"):
+        # Other platforms need not honor XDG_DATA_HOME.
+        env["SEARCH_IWARA_DB"] = str(xdg_data_dir / "search-iwara" / "oreno3d.sqlite3")
     bin_dir = str(_venv_bin_dir(venv_dir))
     existing_path = env.get("PATH", "")
     env["PATH"] = f"{bin_dir}{os.pathsep}{existing_path}" if existing_path else bin_dir
@@ -394,11 +398,20 @@ def _check_offline_db_commands(
         raise SmokeError(f"unexpected backup artifact path: {backup_path}")
     if not backup_path.is_relative_to(tmp_root.resolve()):
         raise SmokeError(f"backup written outside isolated temp root: {backup_path}")
-    with gzip.open(backup_path, "rb") as handle:
-        header = handle.read(len(SQLITE_MAGIC))
-    if header != SQLITE_MAGIC:
-        raise SmokeError(f"compressed backup {backup_path} does not contain a valid SQLite database header")
+    _verify_backup(backup_path)
     _log(f"OK search-iwara db backup --compress -> {backup_path.name}")
+
+
+def _verify_backup(backup_path: Path) -> None:
+    try:
+        with gzip.open(backup_path, "rb") as handle:
+            if handle.read(len(SQLITE_MAGIC)) != SQLITE_MAGIC:
+                raise SmokeError(f"compressed backup {backup_path} has an invalid SQLite header")
+            # Read to EOF so gzip verifies the checksum and length, even for large snapshots.
+            while handle.read(64 * 1024):
+                pass
+    except (OSError, EOFError, zlib.error) as exc:
+        raise SmokeError(f"cannot decompress backup {backup_path}: {exc}") from exc
 
 
 def _allocate_loopback_port() -> int:
@@ -408,16 +421,15 @@ def _allocate_loopback_port() -> int:
 
 
 def _stop_server(process: subprocess.Popen[str], *, log_path: Path, label: str) -> None:
-    if process.poll() is None:
-        process.send_signal(signal.SIGTERM)
-        try:
-            exit_code = process.wait(timeout=SHUTDOWN_TIMEOUT)
-        except subprocess.TimeoutExpired as exc:
-            process.kill()
-            process.wait(timeout=5.0)
-            raise SmokeError(f"{label} did not exit within {SHUTDOWN_TIMEOUT:.0f}s of SIGTERM") from exc
-    else:
-        exit_code = process.returncode
+    if process.poll() is not None:
+        raise SmokeError(f"{label} exited before SIGTERM (exit {process.returncode})")
+    process.send_signal(signal.SIGTERM)
+    try:
+        exit_code = process.wait(timeout=SHUTDOWN_TIMEOUT)
+    except subprocess.TimeoutExpired as exc:
+        process.kill()
+        process.wait(timeout=5.0)
+        raise SmokeError(f"{label} did not exit within {SHUTDOWN_TIMEOUT:.0f}s of SIGTERM") from exc
 
     clean_codes = {0, -int(signal.SIGTERM)}
     if exit_code not in clean_codes:

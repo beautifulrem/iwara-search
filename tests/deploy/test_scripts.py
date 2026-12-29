@@ -391,3 +391,46 @@ def test_smoke_dist_http_probes_pass_and_fail():
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+
+def test_smoke_runtime_ignores_inherited_database_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import os
+    from unittest.mock import patch
+
+    from search_iwara import config
+
+    smoke = _load_smoke_dist_module()
+    for key in ("DB_PATH", "search_iwara_db", "Search_Iwara_Db_Path", "search_iwara_backup_dir"):
+        monkeypatch.setenv(key, str(tmp_path / "outside"))
+    root = tmp_path / "smoke"
+    runtime = smoke._build_runtime_env(root / "venv", home_dir=root / "home", xdg_data_dir=root / "data")
+    # Reproduce the installed package layout, where there is no checkout-local data directory.
+    monkeypatch.setattr(config, "PROJECT_ROOT", root / "venv" / "site-packages")
+    with patch.dict(os.environ, runtime, clear=True):
+        settings = config.Settings(_env_file=None)
+        assert settings.db_path.is_relative_to(root)
+        assert settings.resolved_backup_dir.is_relative_to(root)
+
+
+def test_smoke_reads_entire_backup(tmp_path: Path):
+    import gzip
+
+    smoke = _load_smoke_dist_module()
+    path = tmp_path / "snapshot.sqlite3.gz"
+    data = gzip.compress(smoke.SQLITE_MAGIC + bytes(128 * 1024))
+    path.write_bytes(data)
+    smoke._verify_backup(path)
+    path.write_bytes(data[:-4])
+    with pytest.raises(smoke.SmokeError, match="cannot decompress"):
+        smoke._verify_backup(path)
+
+
+def test_smoke_rejects_server_that_exited_before_sigterm(tmp_path: Path):
+    from unittest.mock import Mock
+
+    smoke = _load_smoke_dist_module()
+    process = Mock(returncode=0)
+    process.poll.return_value = 0
+    with pytest.raises(smoke.SmokeError, match="exited before SIGTERM"):
+        smoke._stop_server(process, log_path=tmp_path / "server.log", label="server")
+    process.send_signal.assert_not_called()
