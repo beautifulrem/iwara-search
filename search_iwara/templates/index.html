@@ -145,7 +145,7 @@
       </div>
       {% endif %}
 
-      <div class="sheet__keyword">
+      <div class="sheet__keyword" data-keyword-mode{% if highlight_terms|length < 2 %} hidden{% endif %}>
         <fieldset class="field segmented-choice">
           <legend class="field__label">{{ tr("filter.keyword.mode") }}</legend>
           <label class="segmented-choice__option"><input type="radio" name="title_mode" value="all"{% if filters.title_mode == "all" %} checked{% endif %}><span>{{ tr("filter.keyword.mode_all") }}</span></label>
@@ -153,8 +153,13 @@
         </fieldset>
       </div>
 
+      {% set metrics_count = (1 if (filters.published_from or filters.published_to) else 0) + (1 if (filters.min_views is not none or filters.max_views is not none) else 0) + (1 if (filters.min_favorites is not none or filters.max_favorites is not none) else 0) %}
+      {% set any_group_active = namespace(value=metrics_count > 0) %}
       {% set groups = {} %}
-      {% for group in filter_groups %}{% set _ = groups.update({group.name: group}) %}{% endfor %}
+      {% for group in filter_groups %}
+        {% set _ = groups.update({group.name: group}) %}
+        {% if group.selected|length > 0 or group.pending_query %}{% set any_group_active.value = True %}{% endif %}
+      {% endfor %}
       {% for key, icon_name, names in [
         ("author", "user", ["author_any", "author_not"]),
         ("character", "sparkles", ["character_any", "character_not"]),
@@ -167,7 +172,8 @@
         {% if groups[name].pending_query %}{% set selected_count.pending = selected_count.pending + 1 %}{% endif %}
       {% endfor %}
       {% set badge_total = selected_count.n + selected_count.pending %}
-      <details class="fgroup" data-fgroup="entity"{% if badge_total %} open{% endif %}>
+      {% set default_open = (not any_group_active.value) and (key in ("tag", "author")) %}
+      <details class="fgroup" data-fgroup="entity" data-fgroup-key="{{ key }}"{% if badge_total or default_open %} open{% endif %}>
         <summary class="fgroup__summary">
           {{ ui.icon(icon_name) }}<span>{{ tr("filter.group." ~ key) }}</span>
           <span class="badge badge--soft" data-fgroup-badge{% if not badge_total %} hidden{% endif %}>{{ badge_total }}</span>
@@ -179,7 +185,6 @@
       </details>
       {% endfor %}
 
-      {% set metrics_count = (1 if (filters.published_from or filters.published_to) else 0) + (1 if (filters.min_views is not none or filters.max_views is not none) else 0) + (1 if (filters.min_favorites is not none or filters.max_favorites is not none) else 0) %}
       <details class="fgroup" data-fgroup="metrics"{% if metrics_count %} open{% endif %}>
         <summary class="fgroup__summary">
           {{ ui.icon("calendar") }}<span>{{ tr("filter.group.metrics") }}</span>
@@ -212,7 +217,7 @@
     </div>
 
     <div class="sheet__foot">
-      <a class="btn btn--ghost" href="{{ clear_filters_href }}">{{ tr("filter.clear_all") }}</a>
+      <a class="btn btn--ghost" href="{{ clear_filters_href }}" data-filter-clear>{{ tr("filter.clear_all") }}</a>
       <button class="btn btn--primary" type="submit">{{ tr("filter.submit") }}</button>
     </div>
   </form>

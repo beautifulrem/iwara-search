@@ -96,8 +96,9 @@ def test_autocomplete_is_keyboard_operable(page: Page, app_url: str, console_err
     goto(page, app_url + "/")
     page.locator('[data-dialog-open="filters"]').first.click()
     group = page.locator("dialog#filters details").filter(has=page.locator("[role=combobox]")).first
-    group.locator("summary").click()  # groups without selections start collapsed
     combo = group.locator("[role=combobox]").first
+    if not combo.is_visible():
+        group.locator("summary").click()
     combo.scroll_into_view_if_needed()
     combo.focus()
     combo.type("Author", delay=20)
@@ -248,8 +249,9 @@ def test_js_filter_form_emits_clean_url_and_resolves_typed_entity(page: Page, ap
     goto(page, app_url + "/")
     page.locator('[data-dialog-open="filters"]').first.click()
     group = page.locator("dialog#filters details").filter(has=page.locator("#f-author_any")).first
-    group.locator("summary").click()
     combo = page.locator("#f-author_any")
+    if not combo.is_visible():
+        group.locator("summary").click()
     combo.fill("Author Eleven")
     listbox_id = combo.get_attribute("aria-controls")
     expect(page.locator(f"#{listbox_id} [role=option]").first).to_be_visible()
@@ -643,6 +645,194 @@ def test_empty_db_mobile_onboarding_axe_and_untruncated_command(browser: Browser
         page.context.close()
 
 
+def test_combobox_error_state_retry_and_empty_distinction(page: Page, app_url: str) -> None:
+    goto(page, app_url + "/?lang=en")
+    page.locator('[data-dialog-open="filters"]').first.click()
+    combo = page.locator("#f-author_any")
+    expect(combo).to_be_visible()
+    container = page.locator("dialog#filters .combo").filter(has=combo)
+    error_box = container.locator(".combo__error")
+    retry_btn = container.locator("[data-combo-retry]")
+    message = container.locator(".combo__message")
+    listbox_id = combo.get_attribute("aria-controls")
+    assert listbox_id is not None
+
+    # 1. HTTP 500 shows inline error + retry button (never "No matches") and announces error
+    fail_mode = {"state": "500"}
+
+    def intercept(route) -> None:  # type: ignore[no-untyped-def]
+        if fail_mode["state"] == "500":
+            route.fulfill(status=500, body="Internal Server Error")
+        elif fail_mode["state"] == "abort":
+            route.abort("failed")
+        else:
+            route.continue_()
+
+    page.route("**/api/authors**", intercept)
+    combo.focus()
+    combo.fill("Author")
+    expect(error_box).to_be_visible()
+    expect(error_box).to_contain_text("Couldn't load suggestions")
+    expect(retry_btn).to_be_visible()
+    expect(message).to_be_hidden()
+    expect(page.locator("#live-region")).to_contain_text("Couldn't load suggestions")
+
+    # 2. Clicking Retry recovers without closing the popup
+    fail_mode["state"] = "ok"
+    retry_btn.click()
+    expect(error_box).to_be_hidden()
+    expect(page.locator(f"#{listbox_id} [role=option]").first).to_be_visible()
+    expect(combo).to_have_attribute("aria-expanded", "true")
+
+    # 3. Network error enters error state, and pressing Enter retries and recovers
+    fail_mode["state"] = "abort"
+    combo.fill("Eleven")
+    expect(error_box).to_be_visible()
+    expect(retry_btn).to_be_visible()
+    fail_mode["state"] = "ok"
+    combo.press("Enter")
+    expect(error_box).to_be_hidden()
+    expect(page.locator(f"#{listbox_id} [role=option]").first).to_be_visible()
+
+    # 4. Genuine zero-hit 200 [] shows "No matches" and hides retry button
+    combo.fill("NoSuchAuthorXYZ999")
+    expect(message).to_be_visible()
+    expect(message).to_contain_text("No matches")
+    expect(error_box).to_be_hidden()
+    page.unroute("**/api/authors**", intercept)
+
+
+def test_detail_multihop_taxonomy_icon_sync_and_mobile_375_visibility(browser: Browser, app_url: str) -> None:
+    # Multi-hop navigation from filtered search -> /movies/200 -> related /movies/201
+    context = browser.new_context(viewport=DESKTOP, color_scheme="light")
+    hermetic(context, app_url)
+    page = context.new_page()
+    goto(page, app_url + "/?lang=en&q=yelan&author_any=11&tag_all=31&origin_not=42")
+    page.locator('main .card__title a[href$="/movies/200"]').first.click()
+    page.wait_for_url("**/movies/200")
+    wait_ready(page)
+
+    # Hop to related movie /movies/201 (which shares author 11, tag 31, and has origin 42 excluded)
+    page.locator('.related .card__title a[href$="/movies/201"]').first.click()
+    page.wait_for_url("**/movies/201")
+    wait_ready(page)
+
+    author_inc = page.locator('.tax-chip__op--inc[data-tax-kind="authors"][data-tax-id="11"]')
+    tag_inc = page.locator('.tax-chip__op--inc[data-tax-kind="tags"][data-tax-id="31"]')
+    expect(author_inc).to_have_class(re.compile(r"\bis-active\b"))
+    expect(author_inc).to_have_attribute("aria-label", "Remove filter Author Eleven")
+    expect(author_inc).to_have_attribute("title", "Remove filter Author Eleven")
+    assert "#i-check" in (author_inc.locator("use").get_attribute("href") or "")
+
+    expect(tag_inc).to_have_class(re.compile(r"\bis-active\b"))
+    expect(tag_inc).to_have_attribute("aria-label", "Remove filter Tag Alpha")
+    assert "#i-check" in (tag_inc.locator("use").get_attribute("href") or "")
+    context.close()
+
+    # Mobile 375px without search context: taxonomy +/- buttons remain visible, >= 44px, zero overflow, axe clean
+    m_ctx = browser.new_context(
+        viewport={"width": 375, "height": 812}, color_scheme="dark", has_touch=True, is_mobile=True
+    )
+    hermetic(m_ctx, app_url)
+    m_page = m_ctx.new_page()
+    goto(m_page, app_url + "/movies/200?lang=en")
+    expect(m_page.locator("[data-back-search]")).to_be_hidden()
+    inc_btn = m_page.locator('.tax-chip__op--inc[data-tax-kind="tags"]').first
+    exc_btn = m_page.locator('.tax-chip__op--exc[data-tax-kind="tags"]').first
+    expect(inc_btn).to_be_visible()
+    expect(exc_btn).to_be_visible()
+    assert m_page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+    _assert_all_targets(m_page, 43.5)
+    results = Axe().run(
+        m_page, options={"runOnly": ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa", "best-practice"]}
+    )
+    assert results.violations_count == 0, results.generate_report()
+    exc_btn.click()
+    m_page.wait_for_url("**tag_not=**")
+    m_ctx.close()
+
+
+def test_filter_sheet_defaults_keyword_mode_clear_and_cancel_restore(page: Page, app_url: str) -> None:
+    # 1. Fresh search: primary groups (author, tag) open by default, keyword mode hidden
+    goto(page, app_url + "/?lang=en")
+    page.locator('[data-dialog-open="filters"]').first.click()
+    dialog = page.locator("dialog#filters")
+    expect(dialog).to_be_visible()
+    expect(page.locator("#f-author_any")).to_be_visible()
+    expect(page.locator("#f-tag_all")).to_be_visible()
+    expect(page.locator("#f-character_any")).to_be_hidden()
+    expect(page.locator("#f-origin_any")).to_be_hidden()
+    expect(page.locator("[data-keyword-mode]")).to_be_hidden()
+
+    # 2. Editing draft filters and cancelling via Escape, close button, and backdrop restores committed state
+    page.locator('dialog#filters .preset-chip[data-preset-field="min_views"]').click()
+    expect(page.locator("#filter-min_views")).to_have_value("1000")
+    page.keyboard.press("Escape")
+    expect(dialog).to_be_hidden()
+    page.locator('[data-dialog-open="filters"]').first.click()
+    expect(page.locator("#filter-min_views")).to_have_value("")
+    expect(page.locator('dialog#filters details[data-fgroup="metrics"] [data-fgroup-badge]')).to_be_hidden()
+
+    # Backdrop click restore
+    page.locator('dialog#filters .preset-chip[data-preset-field="min_views"]').click()
+    expect(page.locator("#filter-min_views")).to_have_value("1000")
+    dialog.evaluate("el => el.dispatchEvent(new MouseEvent('click', { bubbles: true }))")
+    expect(dialog).to_be_hidden()
+    page.locator('[data-dialog-open="filters"]').first.click()
+    expect(page.locator("#filter-min_views")).to_have_value("")
+
+    # Close button restore
+    page.locator('dialog#filters .preset-chip[data-preset-field="min_views"]').click()
+    page.locator("dialog#filters [data-dialog-close]").click()
+    expect(dialog).to_be_hidden()
+    page.locator('[data-dialog-open="filters"]').first.click()
+    expect(page.locator("#filter-min_views")).to_have_value("")
+    page.keyboard.press("Escape")
+
+    # 3. Dynamic keyword mode visibility when typing >= 2 tokens in #site-search
+    page.locator("#site-search").fill("sunrise yelan")
+    page.locator('[data-dialog-open="filters"]').first.click()
+    expect(page.locator("[data-keyword-mode]")).to_be_visible()
+    page.keyboard.press("Escape")
+
+    # 4. In-place Clear all filters on a filtered page preserves q & sort, keeps dialog open, and submits clean URL
+    goto(
+        page, app_url + "/?lang=en&q=sunrise+yelan&title_mode=any&author_any=11&min_views=1000&sort=hot_desc"
+    )
+    page.locator('[data-dialog-open="filters"]').first.click()
+    expect(dialog).to_be_visible()
+    expect(page.locator("[data-keyword-mode]")).to_be_visible()
+    expect(page.locator("dialog#filters .chip")).to_have_count(1)
+    expect(page.locator("#filter-min_views")).to_have_value("1000")
+
+    page.locator("dialog#filters [data-filter-clear]").click()
+    expect(dialog).to_be_visible()  # stayed open, no full-page navigation
+    expect(page.locator("dialog#filters .chip")).to_have_count(0)
+    expect(page.locator("#filter-min_views")).to_have_value("")
+    expect(page.locator('dialog#filters input[name="title_mode"][value="all"]')).to_be_checked()
+    expect(page.locator("dialog#filters [data-fgroup-badge]")).to_have_count(5)
+    for idx in range(5):
+        expect(page.locator("dialog#filters [data-fgroup-badge]").nth(idx)).to_be_hidden()
+    expect(page.locator('dialog#filters .preset-chip[aria-current="true"]')).to_have_count(0)
+
+    # Dismissing after clear restores committed state
+    page.keyboard.press("Escape")
+    expect(dialog).to_be_hidden()
+    page.locator('[data-dialog-open="filters"]').first.click()
+    expect(page.locator("dialog#filters .chip")).to_have_count(1)
+    expect(page.locator("#filter-min_views")).to_have_value("1000")
+    expect(page.locator('dialog#filters input[name="title_mode"][value="any"]')).to_be_checked()
+
+    # Clearing again and submitting navigates to cleared URL preserving q and sort
+    page.locator("dialog#filters [data-filter-clear]").click()
+    page.locator('dialog#filters button[type="submit"]').click()
+    page.wait_for_url(
+        lambda url: "author_any" not in url and "min_views" not in url and "title_mode" not in url
+    )
+    assert "q=sunrise+yelan" in page.url
+    assert "sort=hot_desc" in page.url
+
+
 @pytest.mark.parametrize("lang", ["en", "zh-Hans", "ja"])
 @pytest.mark.parametrize("width", [320, 360])
 def test_narrow_taxonomy_rows_and_chip_wrapping_multilingual(
@@ -715,7 +905,11 @@ def test_narrow_taxonomy_rows_and_chip_wrapping_multilingual(
                 if (!chip.classList.contains('is-static') && (nr.width < 43.5 || nr.height < 43.5)) {
                     smallNames.push({ text, w: nr.width, h: nr.height });
                 }
-                for (const op of chip.querySelectorAll('.tax-chip__op')) {
+                const ops = chip.querySelectorAll('.tax-chip__op');
+                if (!chip.classList.contains('is-static') && ops.length !== 2) {
+                    throw new Error('Expected both taxonomy operations for ' + text);
+                }
+                for (const op of ops) {
                     const r = op.getBoundingClientRect();
                     if (r.width < 43.5 || r.height < 43.5) {
                         smallOps.push({ text, op: op.dataset.taxOp, w: r.width, h: r.height });
@@ -760,8 +954,11 @@ def test_desktop_taxonomy_label_column_does_not_overlap_chips(
                 const dt = row.querySelector('dt')?.getBoundingClientRect();
                 const dd = row.querySelector('dd')?.getBoundingClientRect();
                 if (!dt || !dd) continue;
-                if (dt.right > dd.left + 0.5) {
-                    bad.push({ label: row.querySelector('dt')?.textContent?.trim(), dtRight: dt.right, ddLeft: dd.left });
+                const range = document.createRange();
+                range.selectNodeContents(row.querySelector('dt'));
+                const right = Math.max(dt.right, range.getBoundingClientRect().right);
+                if (right > dd.left + 0.5) {
+                    bad.push({ label: row.querySelector('dt')?.textContent?.trim(), right, ddLeft: dd.left });
                 }
             }
             return bad;
@@ -775,3 +972,61 @@ def test_desktop_taxonomy_label_column_does_not_overlap_chips(
     )
     assert clipped == [], clipped
     page.context.close()
+
+
+def test_sheet_matches_server_whitespace_and_preserves_any(page: Page, app_url: str) -> None:
+    goto(page, app_url + "/?lang=en")
+    page.locator("#site-search").fill("sunrise\u0085yelan")
+    page.locator('[data-dialog-open="filters"]').first.click()
+    expect(page.locator("[data-keyword-mode]")).to_be_visible()
+    page.locator('input[name="title_mode"][value="any"]').check()
+    page.locator('dialog#filters button[type="submit"]').click()
+    page.wait_for_url("**title_mode=any**")
+    wait_ready(page)
+    expect(page.locator("main article").first).to_be_visible()
+
+
+def test_combobox_retyping_immediately_invalidates_suggestions(page: Page, app_url: str) -> None:
+    goto(page, app_url + "/?lang=en")
+    page.locator('[data-dialog-open="filters"]').first.click()
+    combo = page.locator("#f-author_any")
+    combo.fill("Eleven")
+    expect(page.locator('dialog#filters [role="option"]').first).to_be_visible()
+    combo.press("ArrowDown")
+    expect(combo).to_have_attribute("aria-activedescendant", re.compile(".+"))
+    # Dispatch synchronously so this always runs within the debounce window.
+    combo.evaluate("""el => {
+        el.value = 'NoSuchAuthor';
+        el.dispatchEvent(new Event('input', {bubbles: true}));
+        el.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true}));
+    }""")
+    expect(page.locator("dialog#filters .chip")).to_have_count(0)
+    expect(combo).to_have_value("NoSuchAuthor")
+    expect(page.locator("dialog#filters .combo__message:visible")).to_have_text("No matches")
+    assert combo.get_attribute("aria-activedescendant") is None
+
+
+def test_filter_sheet_cancel_after_history_back(page: Page, app_url: str) -> None:
+    goto(page, app_url + "/?lang=en&min_views=123")
+    previous_url = page.url
+    opener = page.locator('[data-dialog-open="filters"]').first
+    dialog = page.locator("dialog#filters")
+    minimum = page.locator("#filter-min_views")
+    opener.click()
+    minimum.fill("456")
+    dialog.locator('button[type="submit"]').click()
+    page.wait_for_url("**min_views=456**")
+    wait_ready(page)
+
+    # Restoring a cached page need not fire another load event.
+    page.evaluate("history.back()")
+    expect(page).to_have_url(previous_url)
+    wait_ready(page)
+    # A cached page can restore its open dialog, while a reload starts with it closed.
+    if not dialog.is_visible():
+        opener.click()
+    minimum.fill("789")
+    page.keyboard.press("Escape")
+    expect(dialog).to_be_hidden()
+    opener.click()
+    expect(minimum).to_have_value("123")

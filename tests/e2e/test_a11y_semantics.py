@@ -64,8 +64,9 @@ def test_checklist_2_filter_dialog_and_combobox(page: Page, app_url: str) -> Non
     assert focused_inside
 
     group = dialog.locator("details").filter(has=page.locator("[role=combobox]")).first
-    group.locator("summary").click()
     combo = group.get_by_role("combobox").first
+    if not combo.is_visible():
+        group.locator("summary").click()
     expect(combo).to_have_accessible_name(re.compile(r"\w"))
     combo.fill("Author")
     expect(combo).to_have_attribute("aria-expanded", "true")
