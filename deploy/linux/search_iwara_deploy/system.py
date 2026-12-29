@@ -658,9 +658,13 @@ def apply_nginx(config: DeployConfig, paths: Paths) -> None:
                 f"nginx setup failed ({exc}), and rollback encountered errors: {details}"
             ) from exc
         raise
-    for failure in remove_temp_files(rollback_tmp):
-        print(f"warning: {failure}", file=sys.stderr)
-    shell.run(["systemctl", "reload", "nginx"])
+    failures = remove_temp_files(rollback_tmp)
+    try:
+        shell.run(["systemctl", "reload", "nginx"])
+    finally:
+        for failure in failures:
+            with contextlib.suppress(OSError, ValueError):  # closed stderr must not mask a reload failure
+                print(f"warning: {failure}", file=sys.stderr)
 
 
 # --- orchestration --------------------------------------------------------------------------

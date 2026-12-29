@@ -1001,9 +1001,13 @@ def test_symlink_cleanup_error_preserves_replacement_error(tmp_path: Path, monke
     assert any("unlink failed" in note for note in exc.value.__notes__)
 
 
-@pytest.mark.parametrize("cleanup_fails", [False, True])
+@pytest.mark.parametrize(("cleanup_fails", "broken_pipe"), [(False, False), (True, False), (True, True)])
 def test_managed_default_stays_enabled_and_validated_site_reloads(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], cleanup_fails: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    cleanup_fails: bool,
+    broken_pipe: bool,
 ):
     paths, default = _debian_layout(tmp_path)
     paths.nginx_enabled = default
@@ -1019,11 +1023,17 @@ def test_managed_default_stays_enabled_and_validated_site_reloads(
         assert path.name.endswith(".tmp")
         raise OSError(errno.EPERM, "unlink failed")
 
+    def reject_warning(*args: object, **kwargs: object) -> None:
+        assert calls[-1] == ["systemctl", "reload", "nginx"]
+        raise BrokenPipeError
+
     if cleanup_fails:
         monkeypatch.setattr(Path, "unlink", fail_removal)
+    if broken_pipe:
+        monkeypatch.setattr(system, "print", reject_warning, raising=False)
     monkeypatch.setattr(shell, "which", lambda name: "/usr/sbin/nginx")
     monkeypatch.setattr(shell, "nginx_version_output", lambda: "nginx version: nginx/1.26.0")
     monkeypatch.setattr(shell, "run", run)
     system.apply_nginx(make_config(server_name="_", tls_mode="http"), paths)
     assert calls == [["nginx", "-t"], ["systemctl", "reload", "nginx"]]
-    assert ("unlink failed" in capsys.readouterr().err) == cleanup_fails
+    assert ("unlink failed" in capsys.readouterr().err) == (cleanup_fails and not broken_pipe)
