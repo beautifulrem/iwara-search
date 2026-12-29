@@ -11,7 +11,9 @@ import os
 import re
 import secrets
 import shutil
-from collections.abc import Callable, Mapping
+import stat
+import tempfile
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any, Final
@@ -257,14 +259,101 @@ def render_env_file(config: DeployConfig) -> str:
     return "\n".join(lines) + "\n"
 
 
-def write_env_file(path: Path, config: DeployConfig) -> None:
+def resolve_write_target(path: Path) -> Path:
+    """Resolve an existing symlink destination so atomic replacement updates its target.
+
+    Non-symlink paths are returned unchanged. Existing symlinks (including chains and
+    dangling links) are resolved before staging so the temporary file is created in the
+    target's parent directory (avoiding ``EXDEV``) and ``os.replace`` preserves the
+    operator-managed symlink. Raises ``IsADirectoryError`` before any write if the
+    resolved target is an existing directory. Refuse other non-regular files,
+    including the device behind a masked systemd unit.
+    """
+    target = path.resolve(strict=False) if path.is_symlink() else path
+    try:
+        mode = target.lstat().st_mode
+    except FileNotFoundError:
+        return target
+    if stat.S_ISDIR(mode):
+        raise IsADirectoryError(f"destination path is a directory: {target}")
+    if not stat.S_ISREG(mode):
+        raise OSError(f"refusing to replace non-regular destination: {target}")
+    return target
+
+
+def remove_temp_files(*paths: Path | None, error: BaseException | None = None) -> list[str]:
+    """Try every removal and preserve the deployment error that triggered cleanup."""
+    failures: list[str] = []
+    for path in paths:
+        if path is None:
+            continue
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            failures.append(f"could not remove {path}: {exc}")
+    if error is not None:
+        for failure in failures:
+            error.add_note(failure)
+    return failures
+
+
+def stage_text_file(path: Path, content: str, *, mode: int) -> Path:
+    """Write and fsync UTF-8 text into a same-directory temporary file with ``mode``."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".search-iwara.", suffix=".tmp", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = -1
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException as exc:
+        if fd != -1:
+            try:
+                os.close(fd)
+            except OSError as close_error:
+                exc.add_note(f"could not close {tmp_path}: {close_error}")
+        remove_temp_files(tmp_path, error=exc)
+        raise
+    return tmp_path
+
+
+def atomic_write_text(path: Path, content: str, *, mode: int) -> None:
+    """Atomically write UTF-8 text to ``path`` with ``mode``, preserving existing symlinks."""
+    atomic_write_files([(path, content, mode)])
+
+
+def atomic_write_files(entries: Sequence[tuple[Path, str, int]]) -> None:
+    """Stage and fsync all files before publishing them with ``os.replace``.
+
+    Each individual file replacement is atomic on POSIX filesystems, and staging
+    every file up front ensures render or write/fsync failures (such as ``ENOSPC``)
+    leave all existing destinations untouched.
+
+    Multi-file publication is not transactionally atomic across files: POSIX has no
+    multi-path atomic rename, so an ``os.replace`` failure partway through publication
+    may leave earlier entries updated while all remaining staged temporary files are
+    cleaned up. Existing symlink destinations are resolved up front before the first
+    write so operator-managed symlinks are preserved.
+    """
+    targets = [(resolve_write_target(path), content, mode) for path, content, mode in entries]
+    staged: list[tuple[Path, Path]] = []
+    try:
+        for target, content, mode in targets:
+            staged.append((stage_text_file(target, content, mode=mode), target))
+        for tmp_path, target in staged:
+            os.replace(tmp_path, target)
+    except BaseException as exc:
+        remove_temp_files(*(tmp_path for tmp_path, _ in staged), error=exc)
+        raise
+
+
+def write_env_file(path: Path, config: DeployConfig) -> None:
     # 0600 root: systemd reads EnvironmentFile= before dropping privileges, and the file
     # holds secrets (alert webhook URL, metrics token).
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(render_env_file(config))
-    path.chmod(0o600)
+    atomic_write_text(path, render_env_file(config), mode=0o600)
 
 
 def migrate_legacy_env(values: Mapping[str, str]) -> tuple[dict[str, str], list[str]]:

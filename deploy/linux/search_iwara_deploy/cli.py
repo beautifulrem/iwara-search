@@ -15,6 +15,7 @@ from .config import (
     PUBLIC_HOST,
     DeployConfig,
     Paths,
+    atomic_write_files,
     default_config,
     default_paths,
     ensure_metrics_token,
@@ -130,12 +131,15 @@ def config_from_install_args(args: argparse.Namespace, paths: Paths) -> DeployCo
 
 
 def render_to_directory(config: DeployConfig, paths: Paths, output: Path) -> None:
-    output.mkdir(parents=True, exist_ok=True)
-    (output / "search-iwara.env").write_text(render_env_file(config), encoding="utf-8")
-    for unit, text in render_units(config, paths).items():
-        (output / unit).write_text(text, encoding="utf-8")
-    nginx = render_nginx_config(config, parse_nginx_version(nginx_version_output()))
-    (output / "search-iwara.nginx.conf").write_text(nginx, encoding="utf-8")
+    env_text = render_env_file(config)
+    units = render_units(config, paths)
+    nginx_text = render_nginx_config(config, parse_nginx_version(nginx_version_output()))
+    entries: list[tuple[Path, str, int]] = [
+        (output / "search-iwara.env", env_text, 0o600),
+        *((output / unit, text, 0o644) for unit, text in units.items()),
+        (output / "search-iwara.nginx.conf", nginx_text, 0o644),
+    ]
+    atomic_write_files(entries)
     print(f"Rendered deployment files into {output}")
 
 
