@@ -91,7 +91,6 @@
 "filter.group.origin" = "原作"
 "filter.group.tag" = "タグ"
 "filter.group.metrics" = "日付と人気指標"
-"filter.keyword.label" = "キーワード"
 "filter.keyword.mode" = "複数キーワードの一致方法"
 "filter.keyword.mode_all" = "すべて含む"
 "filter.keyword.mode_any" = "いずれか含む"
