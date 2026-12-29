@@ -53,6 +53,16 @@ class _FtsSpec:
     token_count: int
 
 
+@dataclass(slots=True, frozen=True)
+class _StructuredWhere:
+    clauses: list[str]
+    params: list[Any]
+    has_selective_driver: bool
+    range_clauses: list[str]
+    range_params: list[Any]
+    required_tag_index: int | None
+
+
 def _without_disjunctive_any(filters: SearchFilters, kind: EntityKind) -> SearchFilters | None:
     if kind == "characters" and filters.character_any:
         return replace(filters, character_any=[])
@@ -246,12 +256,11 @@ class SearchStore:
         params: list[Any] = [match_expr for _, match_expr in fts.branches]
         return "(" + joiner.join(parts) + ")", params
 
-    def _build_non_text_where(
-        self, filters: SearchFilters
-    ) -> tuple[list[str], list[Any], bool, list[str], list[Any]]:
+    def _build_non_text_where(self, filters: SearchFilters) -> _StructuredWhere:
         clauses = ["m.status = 'active'"]
         params: list[Any] = []
         has_selective_driver = False
+        required_tag_index = None
         indexed_range_clauses: list[str] = []
         indexed_range_params: list[Any] = []
 
@@ -259,10 +268,13 @@ class SearchStore:
             ids: list[int] = getattr(filters, field_name)
             if ids:
                 extra_clauses, extra_params = self._entity_clause(kind, mode, ids)
-                clauses.extend(extra_clauses)
-                params.extend(extra_params)
                 if mode != "not" and any(c == "0" or c.startswith("m.id IN (") for c in extra_clauses):
                     has_selective_driver = True
+                if field_name == "tag_all" and len(extra_clauses) > 1:
+                    # _entity_clause puts the least frequent required tag first.
+                    required_tag_index = len(clauses)
+                clauses.extend(extra_clauses)
+                params.extend(extra_params)
 
         if filters.published_from:
             clauses.append("m.published_at >= ?")
@@ -289,7 +301,14 @@ class SearchStore:
             if high is not None:
                 clauses.append(f"COALESCE(m.{column}, 0) <= ?")
                 params.append(high)
-        return clauses, params, has_selective_driver, indexed_range_clauses, indexed_range_params
+        return _StructuredWhere(
+            clauses,
+            params,
+            has_selective_driver,
+            indexed_range_clauses,
+            indexed_range_params,
+            required_tag_index,
+        )
 
     def _has_selective_range_filter(
         self, indexed_range_clauses: list[str], indexed_range_params: list[Any]
@@ -323,7 +342,8 @@ class SearchStore:
             self.conn.execute("ROLLBACK")
 
     def build_where(self, filters: SearchFilters) -> tuple[str, list[Any]]:
-        non_text_clauses, non_text_params, _, _, _ = self._build_non_text_where(filters)
+        structured = self._build_non_text_where(filters)
+        non_text_clauses, non_text_params = structured.clauses, structured.params
         text_clause, text_params = self._text_clause(filters)
         if text_clause:
             clauses = [non_text_clauses[0], text_clause, *non_text_clauses[1:]]
@@ -394,13 +414,20 @@ class SearchStore:
                     return None
         return None
 
-    def _bounded_count(self, where_sql: str, params: list[Any], *, max_results: int) -> tuple[int, bool]:
+    def _bounded_count(
+        self, where_sql: str, params: list[Any], *, max_results: int, tag_driver: bool = False
+    ) -> tuple[int, bool]:
         if where_sql == "m.status = 'active'" and not params:
             raw_total = active_movie_count(self.conn)
         else:
+            source = (
+                "movie_tags driver CROSS JOIN movies m ON m.id = driver.movie_id"
+                if tag_driver
+                else "movies m"
+            )
             raw_total = int(
                 self.conn.execute(
-                    f"SELECT COUNT(*) FROM (SELECT 1 FROM movies m WHERE {where_sql} LIMIT ?)",
+                    f"SELECT COUNT(*) FROM (SELECT 1 FROM {source} WHERE {where_sql} LIMIT ?)",
                     [*params, max_results + 1],
                 ).fetchone()[0]
             )
@@ -507,13 +534,8 @@ class SearchStore:
     def search(self, filters: SearchFilters, *, page: int, page_size: int, max_results: int) -> SearchPage:
         """One page of results. Counting stops at ``max_results`` and is skipped when page 1 < page_size."""
 
-        (
-            non_text_clauses,
-            non_text_params,
-            has_selective_driver,
-            indexed_range_clauses,
-            indexed_range_params,
-        ) = self._build_non_text_where(filters)
+        structured = self._build_non_text_where(filters)
+        non_text_clauses, non_text_params = structured.clauses, structured.params
         non_text_where = " AND ".join(non_text_clauses)
         text_clause, text_params = self._text_clause(filters)
         if text_clause:
@@ -523,8 +545,10 @@ class SearchStore:
             where_sql = non_text_where
             params = non_text_params
 
-        fts = self._fts_spec(filters) if not has_selective_driver else None
-        if fts is not None and self._has_selective_range_filter(indexed_range_clauses, indexed_range_params):
+        fts = self._fts_spec(filters) if not structured.has_selective_driver else None
+        if fts is not None and self._has_selective_range_filter(
+            structured.range_clauses, structured.range_params
+        ):
             fts = None
         sort_sql = SORT_CLAUSES[filters.sort]
         requested_page = max(page, 1)
@@ -550,6 +574,19 @@ class SearchStore:
             )
 
         def count_matches() -> tuple[int, bool]:
+            if (
+                structured.required_tag_index is not None
+                and not text_clause
+                and not structured.has_selective_driver
+                and not structured.range_clauses
+            ):
+                # Counting needs no display order. Stream the required tag's unique
+                # movie IDs from the reverse index, avoiding random probes in hot-score order.
+                count_clauses = non_text_clauses.copy()
+                count_clauses[structured.required_tag_index] = "driver.tag_id = ?"
+                return self._bounded_count(
+                    " AND ".join(count_clauses), params, max_results=max_results, tag_driver=True
+                )
             if fts is None or (len(fts.branches) == 2 and fts.mode == "all"):
                 return self._bounded_count(where_sql, params, max_results=max_results)
             return self._bounded_count_fts(fts, non_text_where, non_text_params, max_results=max_results)

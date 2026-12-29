@@ -540,8 +540,8 @@ def test_selective_structured_range_filter_bypasses_fts_driver(
     # Selective: only 50 rows out of 6,000 have view_count >= 1_000_000.
     flt_sel_single = SearchFilters(q="dance", min_views=1_000_000, sort="published_desc")
     flt_sel_any = SearchFilters(q="aa dance", title_mode="any", min_views=1_000_000, sort="published_desc")
-    _, _, _, range_clauses, range_params = store._build_non_text_where(flt_sel_any)
-    assert store._has_selective_range_filter(range_clauses, range_params) is True
+    narrow = store._build_non_text_where(flt_sel_any)
+    assert store._has_selective_range_filter(narrow.range_clauses, narrow.range_params) is True
     for flt in (flt_sel_single, flt_sel_any):
         _assert_parity(store, flt, page=1, page_size=36, max_results=10_000)
         _assert_parity(store, flt, page=2, page_size=36, max_results=10_000)
@@ -552,8 +552,8 @@ def test_selective_structured_range_filter_bypasses_fts_driver(
     flt_broad = SearchFilters(
         q="aa dance", title_mode="any", published_from="2020-01-01", sort="published_asc"
     )
-    _, _, _, broad_clauses, broad_params = store._build_non_text_where(flt_broad)
-    assert store._has_selective_range_filter(broad_clauses, broad_params) is False
+    broad = store._build_non_text_where(flt_broad)
+    assert store._has_selective_range_filter(broad.range_clauses, broad.range_params) is False
     _assert_parity(store, flt_broad, page=1, page_size=36, max_results=10_000)
 
 
@@ -652,3 +652,37 @@ def test_mixed_any_count_consistent_during_concurrent_index_refresh(tmp_path: Pa
 
     reader.close()
     writer.close()
+
+
+def test_popular_required_tags_stream_count_in_relation_order(
+    fts_conn: sqlite3.Connection,
+) -> None:
+    """Exercise the large-tag plan on a small fixture without changing its actual matches."""
+    store = SearchStore(fts_conn)
+    fts_conn.execute("SAVEPOINT large_tags")
+    try:
+        fts_conn.execute("UPDATE entity_stats SET movie_count = 30000 WHERE kind = 'tags'")
+        filters = SearchFilters(tag_all=[1, 10, 1], tag_not=[3])
+        statements: list[str] = []
+        fts_conn.set_trace_callback(statements.append)
+        try:
+            for cap in (3, 10, 100):
+                for page in (1, 2, 20):
+                    _assert_parity(store, filters, page=page, page_size=3, max_results=cap)
+        finally:
+            fts_conn.set_trace_callback(None)
+        [count, *_] = [sql for sql in statements if "FROM movie_tags driver CROSS JOIN movies m" in sql]
+        plan = [r[3] for r in fts_conn.execute("EXPLAIN QUERY PLAN " + count)]
+        assert any("idx_movie_tags_reverse" in step for step in plan), plan
+        assert not any("TEMP B-TREE" in step for step in plan), plan
+        for other in (
+            SearchFilters(q="dance", tag_all=[1, 10], tag_not=[3]),
+            SearchFilters(tag_all=[1, 10], min_views=100),
+            SearchFilters(tag_all=[1, 10], tag_any=[1, 4], origin_not=[3]),
+            SearchFilters(tag_all=[1, 999]),
+            SearchFilters(tag_all=[1, 10], author_any=[1]),
+        ):
+            _assert_parity(store, other, page=2, page_size=3)
+    finally:
+        fts_conn.execute("ROLLBACK TO large_tags")
+        fts_conn.execute("RELEASE large_tags")
