@@ -1004,3 +1004,26 @@ def test_combobox_retyping_immediately_invalidates_suggestions(page: Page, app_u
     expect(combo).to_have_value("NoSuchAuthor")
     expect(page.locator("dialog#filters .combo__message:visible")).to_have_text("No matches")
     assert combo.get_attribute("aria-activedescendant") is None
+
+
+def test_filter_sheet_cancel_after_history_back(page: Page, app_url: str) -> None:
+    goto(page, app_url + "/?lang=en&min_views=123")
+    opener = page.locator('[data-dialog-open="filters"]').first
+    dialog = page.locator("dialog#filters")
+    minimum = page.locator("#filter-min_views")
+    opener.click()
+    minimum.fill("456")
+    dialog.locator('button[type="submit"]').click()
+    page.wait_for_url("**min_views=456**")
+    wait_ready(page)
+
+    page.go_back()
+    wait_ready(page)
+    # A cached page can restore its open dialog, while a reload starts with it closed.
+    if not dialog.is_visible():
+        opener.click()
+    minimum.fill("789")
+    page.keyboard.press("Escape")
+    expect(dialog).to_be_hidden()
+    opener.click()
+    expect(minimum).to_have_value("123")

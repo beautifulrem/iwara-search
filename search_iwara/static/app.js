@@ -810,8 +810,6 @@ function initFilterForms() {
       /** @returns {el is HTMLDetailsElement} */ (el) => el instanceof HTMLDetailsElement,
     ).map((details) => ({ details, open: details.open }));
 
-    let submitting = false;
-
     const restoreCommitted = () => {
       for (const { handle, snap } of comboSnaps) handle.restore(snap);
       for (const { input, value } of rangeSnaps) input.value = value;
@@ -826,9 +824,9 @@ function initFilterForms() {
       new MutationObserver(() => {
         if (dialog.open) syncKeywordMode();
       }).observe(dialog, { attributes: true, attributeFilter: ["open"] });
-      dialog.addEventListener("close", () => {
-        if (!submitting) restoreCommitted();
-      });
+      // Submission already captured the URL. A later dismissal, including after
+      // a back/forward cache restore, always discards the current draft.
+      dialog.addEventListener("close", restoreCommitted);
     }
 
     form.addEventListener("click", (event) => {
@@ -882,7 +880,6 @@ function initFilterForms() {
         if (key === "title_mode" && (value === "all" || !multiToken)) continue;
         params.append(key, value);
       }
-      submitting = true;
       startProgress();
       for (const button of form.querySelectorAll('button[type="submit"]')) {
         button.setAttribute("aria-busy", "true");
