@@ -141,6 +141,7 @@ def _stub_install_host(
     write_env_error: BaseException | None = None,
     write_units_error: BaseException | None = None,
     daemon_reload_error: BaseException | None = None,
+    fail_event: str | None = None,
 ) -> list[str]:
     events: list[str] = []
 
@@ -170,6 +171,8 @@ def _stub_install_host(
 
     def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         events.append(" ".join(cmd))
+        if events[-1] == fail_event:
+            raise subprocess.CalledProcessError(1, cmd)
         if cmd == ["systemctl", "daemon-reload"] and daemon_reload_error is not None:
             raise daemon_reload_error
         return subprocess.CompletedProcess(cmd, 0, "", "")
@@ -182,6 +185,8 @@ def _stub_install_host(
 
     def fake_migrate(_cfg: object) -> None:
         events.append("migrate_database")
+        if fail_event == "migrate_database":
+            raise system.DeployError("migration failed")
 
     monkeypatch.setattr(shell, "run", fake_run)
     monkeypatch.setattr(system, "backup_now", fake_backup)
@@ -478,6 +483,63 @@ def test_update_deployment_recovers_only_active_timers_on_pre_migration_setup_fa
     assert "systemctl restart search-iwara-web.service" not in events
     assert "systemctl start search-iwara-web.service" not in events
     assert "migrate_database" not in events
+
+
+@pytest.mark.parametrize("failure", [FileNotFoundError(), PermissionError()])
+def test_missing_backup_executable_aborts_before_changing_release(
+    tmp_path, paths, monkeypatch: pytest.MonkeyPatch, failure: OSError
+):  # type: ignore[no-untyped-def]
+    db = tmp_path / "catalogue.sqlite3"
+    db.touch()
+    config = make_config(app_dir=str(tmp_path), db_path=str(db))
+    events = _stub_install_host(
+        monkeypatch,
+        unit_states={"search-iwara-sync.timer": "active", "search-iwara-web.service": "active"},
+        backup_error=failure,
+    )
+    with pytest.raises(system.DeployError, match="verified backup") as exc:
+        system.update_deployment(config, paths)
+    assert config.venv_bin in str(exc.value)
+    assert "--skip-backup" in str(exc.value)
+    assert events == [
+        "systemctl stop search-iwara-sync.timer",
+        "backup_now",
+        "systemctl start search-iwara-sync.timer",
+    ]
+
+
+@pytest.mark.parametrize(
+    "fail_event",
+    [
+        "systemctl stop search-iwara-web.service",
+        "migrate_database",
+        "systemctl enable search-iwara-web.service search-iwara-sync.timer search-iwara-backup.timer",
+        "systemctl restart search-iwara-web.service",
+        "systemctl restart search-iwara-sync.timer search-iwara-backup.timer",
+    ],
+)
+def test_timer_recovery_around_migration(tmp_path, paths, monkeypatch: pytest.MonkeyPatch, fail_event: str):  # type: ignore[no-untyped-def]
+    db = tmp_path / "catalogue.sqlite3"
+    db.touch()
+    config = make_config(app_dir=str(tmp_path), db_path=str(db))
+    events = _stub_install_host(
+        monkeypatch,
+        unit_states={
+            "search-iwara-sync.timer": "inactive",
+            "search-iwara-backup.timer": "active",
+            "search-iwara-web.service": "active",
+        },
+        fail_event=fail_event,
+    )
+    migrating = fail_event == "migrate_database"
+    with pytest.raises(system.DeployError if migrating else subprocess.CalledProcessError):
+        system.update_deployment(config, paths)
+    assert fail_event in events
+    assert "systemctl start search-iwara-sync.timer" not in events
+    if migrating:
+        assert events[-1] == "migrate_database"
+    else:
+        assert events[-1] == "systemctl start search-iwara-backup.timer"
 
 
 def _patch_prepare_env(monkeypatch: pytest.MonkeyPatch) -> tuple[list[int], list[int]]:

@@ -554,6 +554,15 @@ def _prepare_release(config: DeployConfig, paths: Paths, *, skip_backup: bool, u
         _pre_upgrade_backup(config)
 
 
+def _restore_stopped_timers(stopped: list[str]) -> None:
+    for timer in stopped:
+        try:
+            shell.run(["systemctl", "start", timer])
+        except (subprocess.CalledProcessError, OSError):
+            with contextlib.suppress(OSError, ValueError):
+                print(f"warning: failed to restore {timer} after deployment failure")
+
+
 def apply_install(
     config: DeployConfig, paths: Paths, *, skip_backup: bool = False, update: bool = False
 ) -> None:
@@ -577,20 +586,23 @@ def apply_install(
         write_env_file(paths.env_file, config)
         write_units(config, paths)
         shell.run(["systemctl", "daemon-reload"])
+        web_active, _ = shell.systemctl_state(WEB_UNIT)
+        if web_active in _STOPPABLE_SERVICE_STATES:
+            shell.run(["systemctl", "stop", WEB_UNIT])
     except BaseException:
-        for timer in stopped_timers:
-            try:
-                shell.run(["systemctl", "start", timer])
-            except (subprocess.CalledProcessError, OSError):
-                print(f"warning: failed to restore {timer} after pre-upgrade failure")
+        _restore_stopped_timers(stopped_timers)
         raise
-    web_active, _ = shell.systemctl_state(WEB_UNIT)
-    if web_active in _STOPPABLE_SERVICE_STATES:
-        shell.run(["systemctl", "stop", WEB_UNIT])
+
+    # An incomplete migration is the one point at which scheduled writers and
+    # backup rotation must stay paused until an operator verifies the database.
     migrate_database(config)
-    shell.run(["systemctl", "enable", WEB_UNIT, *TIMER_UNITS])
-    shell.run(["systemctl", "restart", WEB_UNIT])
-    shell.run(["systemctl", "restart", *TIMER_UNITS])
+    try:
+        shell.run(["systemctl", "enable", WEB_UNIT, *TIMER_UNITS])
+        shell.run(["systemctl", "restart", WEB_UNIT])
+        shell.run(["systemctl", "restart", *TIMER_UNITS])
+    except BaseException:
+        _restore_stopped_timers(stopped_timers)
+        raise
     apply_nginx(config, paths)
     if wait_for_health(config):
         print(f"Health check OK: {WEB_UNIT} answers /healthz")
@@ -605,7 +617,14 @@ def update_deployment(config: DeployConfig, paths: Paths, *, skip_backup: bool =
 
 def _pre_upgrade_backup(config: DeployConfig) -> None:
     print("Taking pre-upgrade database backup...")
-    code = backup_now(config)
+    try:
+        code = backup_now(config)
+    except (FileNotFoundError, PermissionError) as exc:
+        raise DeployError(
+            f"Cannot run the installed backup command {config.venv_bin} as {config.service_user}. "
+            "Repair the installed release or take a verified backup separately before retrying "
+            "with --skip-backup."
+        ) from exc
     if code != 0:
         raise DeployError(
             f"pre-upgrade backup failed (exit {code}); aborting before migration "

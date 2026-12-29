@@ -123,6 +123,10 @@ When an existing database is present, `install` and `update` pause scheduled job
 
 If the backup fails, the old web process keeps serving and the installer restarts only timers it stopped. Fix the backup error and retry the update. Take a verified backup yourself before manually replacing the checkout or virtual environment. The systemd sync job uses `--no-migrate` and refuses to run on a missing or incompatible schema. The web unit and manual sync commands can migrate the database at startup.
 
+If the installed executable or its interpreter is missing, repair the existing release first. Alternatively, create and verify a separate SQLite online backup before retrying with `--skip-backup`. Never copy an open database without accounting for its WAL.
+
+If stopping the web service fails, or if restarting services fails after a successful migration, the installer attempts to resume the timers it paused. A failed migration leaves scheduled jobs stopped. Verify the database and fix the migration or restore a compatible backup before rerunning the deployment.
+
 ### Deployment Environment Variables
 
 Configured in `/etc/search-iwara/search-iwara.env` (see [`search-iwara.env.example`](../deploy/linux/search-iwara.env.example)):
