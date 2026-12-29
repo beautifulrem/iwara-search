@@ -305,3 +305,36 @@ def test_atomic_write_accepts_a_full_length_basename(tmp_path: Path):
     cfg.atomic_write_text(dest, "after", mode=0o600)
     assert dest.read_text(encoding="utf-8") == "after"
     assert list(tmp_path.iterdir()) == [dest]
+
+
+@pytest.mark.parametrize("failure", ["stage", "replace", "batch"])
+def test_temp_removal_failure_preserves_primary_error_and_continues_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+):
+    removed: list[Path] = []
+    real_unlink = Path.unlink
+
+    def fail_publication(*args: object) -> None:
+        raise OSError(errno.EIO, "primary failure")
+
+    def fail_first_removal(path: Path, *, missing_ok: bool = False) -> None:
+        removed.append(path)
+        if len(removed) == 1:
+            raise OSError(errno.EPERM, "unlink failed")
+        real_unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(os, "fsync" if failure == "stage" else "replace", fail_publication)
+    monkeypatch.setattr(Path, "unlink", fail_first_removal)
+
+    def publish() -> None:
+        if failure == "batch":
+            cfg.atomic_write_files([(tmp_path / str(n), "content", 0o600) for n in range(3)])
+        else:
+            cfg.atomic_write_text(tmp_path / "example.conf", "contents", mode=0o600)
+
+    with pytest.raises(OSError, match="primary failure") as exc:
+        publish()
+    assert exc.value.errno == errno.EIO
+    assert len(removed) == (3 if failure == "batch" else 1)
+    assert list(tmp_path.iterdir()) == [removed[0]]
+    assert any(str(removed[0]) in text for text in exc.value.__notes__)

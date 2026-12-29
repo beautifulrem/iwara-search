@@ -11,6 +11,7 @@ import secrets
 import shlex
 import stat
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -27,6 +28,7 @@ from .config import (
     Paths,
     atomic_write_files,
     config_env_values,
+    remove_temp_files,
     resolve_write_target,
     stage_text_file,
     validate_config,
@@ -470,7 +472,8 @@ def disable_stock_default_site(config: DeployConfig, paths: Paths) -> tuple[Path
     if paths.nginx_enabled is None or not is_catch_all(config):
         return None
     link = paths.nginx_enabled.parent / "default"
-    if not link.is_symlink():
+    # An operator may intentionally manage sites-enabled/default itself.
+    if link == paths.nginx_enabled or not link.is_symlink():
         return None
     target = Path(os.readlink(link))
     if target.name != "default" or target.parent.name != "sites-available":
@@ -513,8 +516,8 @@ def _replace_symlink(link: Path, target: Path) -> None:
         raise FileExistsError(f"could not allocate temporary symlink in {link.parent}")
     try:
         os.replace(tmp_link, link)
-    except BaseException:
-        tmp_link.unlink(missing_ok=True)
+    except BaseException as exc:
+        remove_temp_files(tmp_link, error=exc)
         raise
 
 
@@ -529,19 +532,6 @@ def _restore_enabled_link(nginx_enabled: Path, previous_target: Path | None) -> 
         if nginx_enabled.is_symlink():
             nginx_enabled.unlink()
         nginx_enabled.symlink_to(previous_target)
-
-
-def _remove_nginx_temps(*paths: Path | None) -> list[str]:
-    """Try every removal and preserve the deployment error that triggered cleanup."""
-    failures: list[str] = []
-    for path in paths:
-        if path is None:
-            continue
-        try:
-            path.unlink(missing_ok=True)
-        except OSError as exc:
-            failures.append(f"could not remove {path}: {exc}")
-    return failures
 
 
 def _rollback_nginx_changes(
@@ -582,7 +572,7 @@ def _rollback_nginx_changes(
                 disabled_default[0].symlink_to(disabled_default[1])
         except OSError as rb_exc:
             recovery_errors.append(f"default link restore failed: {rb_exc}")
-    recovery_errors.extend(_remove_nginx_temps(candidate_tmp, rollback_tmp))
+    recovery_errors.extend(remove_temp_files(candidate_tmp, rollback_tmp))
     return recovery_errors
 
 
@@ -595,7 +585,7 @@ def _stage_nginx_candidate(site_target: Path, rendered: str) -> tuple[Path, Path
             rollback_tmp = _prepare_rollback_file(site_target)
         candidate_tmp = stage_text_file(site_target, rendered, mode=0o644)
     except BaseException as exc:
-        failures = _remove_nginx_temps(candidate_tmp, rollback_tmp)
+        failures = remove_temp_files(candidate_tmp, rollback_tmp)
         if failures:
             details = "; ".join(failures)
             raise DeployError(f"nginx staging failed ({exc}). Cleanup errors: {details}") from exc
@@ -668,8 +658,8 @@ def apply_nginx(config: DeployConfig, paths: Paths) -> None:
                 f"nginx setup failed ({exc}), and rollback encountered errors: {details}"
             ) from exc
         raise
-    if rollback_tmp is not None:
-        rollback_tmp.unlink(missing_ok=True)
+    for failure in remove_temp_files(rollback_tmp):
+        print(f"warning: {failure}", file=sys.stderr)
     shell.run(["systemctl", "reload", "nginx"])
 
 

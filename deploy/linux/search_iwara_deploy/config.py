@@ -281,6 +281,22 @@ def resolve_write_target(path: Path) -> Path:
     return target
 
 
+def remove_temp_files(*paths: Path | None, error: BaseException | None = None) -> list[str]:
+    """Try every removal and preserve the deployment error that triggered cleanup."""
+    failures: list[str] = []
+    for path in paths:
+        if path is None:
+            continue
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            failures.append(f"could not remove {path}: {exc}")
+    if error is not None:
+        for failure in failures:
+            error.add_note(failure)
+    return failures
+
+
 def stage_text_file(path: Path, content: str, *, mode: int) -> Path:
     """Write and fsync UTF-8 text into a same-directory temporary file with ``mode``."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -293,23 +309,20 @@ def stage_text_file(path: Path, content: str, *, mode: int) -> Path:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
-    except BaseException:
+    except BaseException as exc:
         if fd != -1:
-            os.close(fd)
-        tmp_path.unlink(missing_ok=True)
+            try:
+                os.close(fd)
+            except OSError as close_error:
+                exc.add_note(f"could not close {tmp_path}: {close_error}")
+        remove_temp_files(tmp_path, error=exc)
         raise
     return tmp_path
 
 
 def atomic_write_text(path: Path, content: str, *, mode: int) -> None:
     """Atomically write UTF-8 text to ``path`` with ``mode``, preserving existing symlinks."""
-    target = resolve_write_target(path)
-    tmp_path = stage_text_file(target, content, mode=mode)
-    try:
-        os.replace(tmp_path, target)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    atomic_write_files([(path, content, mode)])
 
 
 def atomic_write_files(entries: Sequence[tuple[Path, str, int]]) -> None:
@@ -332,9 +345,8 @@ def atomic_write_files(entries: Sequence[tuple[Path, str, int]]) -> None:
             staged.append((stage_text_file(target, content, mode=mode), target))
         for tmp_path, target in staged:
             os.replace(tmp_path, target)
-    except BaseException:
-        for tmp_path, _ in staged:
-            tmp_path.unlink(missing_ok=True)
+    except BaseException as exc:
+        remove_temp_files(*(tmp_path for tmp_path, _ in staged), error=exc)
         raise
 
 

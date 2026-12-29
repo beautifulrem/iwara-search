@@ -59,35 +59,6 @@ def test_render_command_writes_all_files(tmp_path: Path, paths: Paths):
     assert {"search-iwara.env", "search-iwara-web.service", "search-iwara.nginx.conf"} <= names
 
 
-def test_menu_lists_every_action():
-    assert list(cli.MENU) == [str(i) for i in range(1, 9)]
-
-
-def test_manage_entry_point_runs_standalone(tmp_path: Path, paths: Paths):
-    import subprocess
-    import sys
-
-    cfg.write_env_file(paths.env_file, make_config())
-    script = Path(__file__).resolve().parents[2] / "deploy" / "linux" / "manage.py"
-    result = subprocess.run(
-        [
-            sys.executable,
-            str(script),
-            "render",
-            "--env-file",
-            str(paths.env_file),
-            "--output",
-            str(tmp_path / "o"),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-        cwd="/",
-    )
-    assert result.returncode == 0, result.stderr
-    assert (tmp_path / "o" / "search-iwara-web.service").exists()
-
-
 def test_render_to_directory_preserves_existing_bundle_on_render_failure(
     tmp_path: Path, paths: Paths, monkeypatch: pytest.MonkeyPatch
 ):
@@ -176,3 +147,32 @@ def test_render_to_directory_preserves_existing_symlink_destinations(tmp_path: P
     assert env_target.stat().st_mode & 0o777 == 0o600
     assert nginx_target.stat().st_mode & 0o777 == 0o644
     assert sorted(p.name for p in managed.iterdir()) == ["env.conf", "site.conf"]
+
+
+def test_menu_lists_every_action():
+    assert list(cli.MENU) == [str(i) for i in range(1, 9)]
+
+
+def test_manage_entry_point_runs_standalone(tmp_path: Path, paths: Paths):
+    import subprocess
+    import sys
+
+    cfg.write_env_file(paths.env_file, make_config())
+    script = Path(__file__).resolve().parents[2] / "deploy" / "linux" / "manage.py"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "render",
+            "--env-file",
+            str(paths.env_file),
+            "--output",
+            str(tmp_path / "o"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd="/",
+    )
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "o" / "search-iwara-web.service").exists()
