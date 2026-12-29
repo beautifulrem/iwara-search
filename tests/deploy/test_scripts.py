@@ -437,3 +437,33 @@ def test_smoke_rejects_server_that_exited_before_sigterm(tmp_path: Path):
     with pytest.raises(smoke.SmokeError, match="exited before SIGTERM"):
         smoke._stop_server(process, log_path=tmp_path / "server.log", label="server")
     process.send_signal.assert_not_called()
+
+
+def test_smoke_install_ignores_destination_overrides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import os
+
+    smoke = _load_smoke_dist_module()
+    keys = (
+        "PIP_TARGET",
+        "PIP_PREFIX",
+        "PIP_ROOT",
+        "PIP_USER",
+        "PIP_PYTHON",
+        "UV_TARGET",
+        "UV_PREFIX",
+        "UV_SYSTEM_PYTHON",
+        "UV_CONFIG_FILE",
+        "PYTHONHOME",
+        "PYTHONPATH",
+        "VIRTUAL_ENV",
+        "UV_PROJECT_ENVIRONMENT",
+    )
+    for key in keys:
+        monkeypatch.setenv(key, str(tmp_path / "outside"))
+    monkeypatch.setenv("PIP_CONFIG_FILE", str(tmp_path / "pip.conf"))
+    monkeypatch.setenv("PIP_INDEX_URL", "https://example.invalid/simple")
+    env = smoke._build_install_env()
+    assert not set(keys).intersection(env)
+    assert env["PIP_CONFIG_FILE"] == os.devnull
+    assert env["UV_NO_CONFIG"] == "1"
+    assert env["PIP_INDEX_URL"] == "https://example.invalid/simple"

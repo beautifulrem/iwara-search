@@ -251,11 +251,29 @@ def _build_runtime_env(venv_dir: Path, *, home_dir: Path, xdg_data_dir: Path) ->
 
 
 def _build_install_env() -> dict[str, str]:
-    return {
-        key: value
-        for key, value in os.environ.items()
-        if key not in {"PYTHONPATH", "VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", "UV_FROZEN"}
+    # Keep index, proxy and certificate settings. A caller's pip/uv install
+    # destination must never redirect files outside the disposable venv.
+    overrides = {
+        "PYTHONHOME",
+        "PYTHONPATH",
+        "VIRTUAL_ENV",
+        "PIP_PREFIX",
+        "PIP_PYTHON",
+        "PIP_ROOT",
+        "PIP_TARGET",
+        "PIP_USER",
+        "PIP_CONFIG_FILE",
+        "UV_CONFIG_FILE",
+        "UV_FROZEN",
+        "UV_NO_CONFIG",
+        "UV_PREFIX",
+        "UV_PROJECT_ENVIRONMENT",
+        "UV_SYSTEM_PYTHON",
+        "UV_TARGET",
     }
+    env = {key: value for key, value in os.environ.items() if key.upper() not in overrides}
+    env.update(PIP_CONFIG_FILE=os.devnull, UV_NO_CONFIG="1")
+    return env
 
 
 def _run_checked(
