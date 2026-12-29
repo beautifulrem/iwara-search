@@ -655,6 +655,7 @@ def test_narrow_taxonomy_rows_and_chip_wrapping_multilingual(
         "SuperLongUnbrokenTaxonomyTagNameWithoutAnySpacesOrHyphens2026",
         "Cafe\u0301Re\u0301sume\u0301CombiningMarkTag\u0308\u0301WithoutSpaces",
         "猫",
+        "i",
     }
 
     context = browser.new_context(viewport={"width": width, "height": 800}, has_touch=True)
@@ -747,6 +748,11 @@ def test_desktop_taxonomy_label_column_does_not_overlap_chips(
     browser: Browser, taxonomy_app_url: str
 ) -> None:
     page = open_page(browser, taxonomy_app_url, "/movies/900?lang=en", viewport=DESKTOP, scheme="light")
+    short_link = page.locator("a.tax-chip__name").filter(has_text=re.compile("^i$"))
+    expect(short_link).to_be_visible()
+    bounds = short_link.bounding_box()
+    assert bounds is not None
+    assert min(bounds["width"], bounds["height"]) >= 24, bounds
     overlaps = page.evaluate(
         """() => {
             const bad = [];

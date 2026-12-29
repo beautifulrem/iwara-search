@@ -91,6 +91,7 @@ def taxonomy_app_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
                     (94, "SuperLongUnbrokenTaxonomyTagNameWithoutAnySpacesOrHyphens2026"),
                     (95, "Cafe\u0301Re\u0301sume\u0301CombiningMarkTag\u0308\u0301WithoutSpaces"),
                     (96, "猫"),
+                    (97, "i"),
                 ],
                 views=1500,
                 favorites=250,
