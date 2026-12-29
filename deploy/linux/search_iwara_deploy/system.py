@@ -487,7 +487,7 @@ def _prepare_rollback_file(target: Path) -> Path:
     staging a synced copy before publication if hard linking is not supported.
     """
     for _ in range(16):
-        backup = target.parent / f".{target.name}.{secrets.token_hex(6)}.rollback.tmp"
+        backup = target.parent / f".search-iwara.{secrets.token_hex(6)}.rollback.tmp"
         try:
             os.link(target, backup)
             return backup
@@ -503,7 +503,7 @@ def _replace_symlink(link: Path, target: Path) -> None:
     """Create or atomically replace a symlink at ``link`` pointing to ``target``."""
     link.parent.mkdir(parents=True, exist_ok=True)
     for _ in range(16):
-        tmp_link = link.parent / f".{link.name}.{secrets.token_hex(6)}.tmp"
+        tmp_link = link.parent / f".search-iwara.{secrets.token_hex(6)}.tmp"
         try:
             tmp_link.symlink_to(target)
             break
@@ -529,6 +529,19 @@ def _restore_enabled_link(nginx_enabled: Path, previous_target: Path | None) -> 
         if nginx_enabled.is_symlink():
             nginx_enabled.unlink()
         nginx_enabled.symlink_to(previous_target)
+
+
+def _remove_nginx_temps(*paths: Path | None) -> list[str]:
+    """Try every removal and preserve the deployment error that triggered cleanup."""
+    failures: list[str] = []
+    for path in paths:
+        if path is None:
+            continue
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            failures.append(f"could not remove {path}: {exc}")
+    return failures
 
 
 def _rollback_nginx_changes(
@@ -569,10 +582,7 @@ def _rollback_nginx_changes(
                 disabled_default[0].symlink_to(disabled_default[1])
         except OSError as rb_exc:
             recovery_errors.append(f"default link restore failed: {rb_exc}")
-    if candidate_tmp is not None:
-        candidate_tmp.unlink(missing_ok=True)
-    if rollback_tmp is not None:
-        rollback_tmp.unlink(missing_ok=True)
+    recovery_errors.extend(_remove_nginx_temps(candidate_tmp, rollback_tmp))
     return recovery_errors
 
 
@@ -584,11 +594,11 @@ def _stage_nginx_candidate(site_target: Path, rendered: str) -> tuple[Path, Path
         if site_target.exists():
             rollback_tmp = _prepare_rollback_file(site_target)
         candidate_tmp = stage_text_file(site_target, rendered, mode=0o644)
-    except BaseException:
-        if candidate_tmp is not None:
-            candidate_tmp.unlink(missing_ok=True)
-        if rollback_tmp is not None:
-            rollback_tmp.unlink(missing_ok=True)
+    except BaseException as exc:
+        failures = _remove_nginx_temps(candidate_tmp, rollback_tmp)
+        if failures:
+            details = "; ".join(failures)
+            raise DeployError(f"nginx staging failed ({exc}). Cleanup errors: {details}") from exc
         raise
     return candidate_tmp, rollback_tmp
 

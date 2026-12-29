@@ -297,3 +297,11 @@ def test_atomic_write_rejects_special_files_before_publishing(tmp_path: Path, vi
     assert special.is_fifo()
     assert destination.is_symlink() == via_link
     assert not list(tmp_path.glob(".*.tmp"))
+
+
+def test_atomic_write_accepts_a_full_length_basename(tmp_path: Path):
+    dest = tmp_path / ("a" * os.pathconf(tmp_path, "PC_NAME_MAX"))
+    dest.write_text("before", encoding="utf-8")
+    cfg.atomic_write_text(dest, "after", mode=0o600)
+    assert dest.read_text(encoding="utf-8") == "after"
+    assert list(tmp_path.iterdir()) == [dest]

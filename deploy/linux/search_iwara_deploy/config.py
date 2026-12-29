@@ -284,7 +284,7 @@ def resolve_write_target(path: Path) -> Path:
 def stage_text_file(path: Path, content: str, *, mode: int) -> Path:
     """Write and fsync UTF-8 text into a same-directory temporary file with ``mode``."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    fd, tmp_name = tempfile.mkstemp(prefix=".search-iwara.", suffix=".tmp", dir=path.parent)
     tmp_path = Path(tmp_name)
     try:
         os.fchmod(fd, mode)

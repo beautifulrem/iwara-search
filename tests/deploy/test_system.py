@@ -353,7 +353,7 @@ def test_apply_nginx_rollback_restores_default_link_even_if_site_rollback_fails(
     # Recover both links independently, and keep the old site for manual recovery.
     assert default_link.is_symlink()
     assert paths.nginx_enabled.readlink() == previous_link
-    [backup] = paths.nginx_site.parent.glob(".search-iwara.conf.*.tmp")
+    [backup] = paths.nginx_site.parent.glob(".search-iwara.*.tmp")
     assert str(backup) in str(exc_info.value)
     assert backup.read_text(encoding="utf-8") == original_site
 
@@ -955,3 +955,29 @@ def test_prepare_directories_closes_fds_on_error(tmp_path: Path, monkeypatch: py
     with pytest.raises(system.DeployError):
         system.prepare_directories(cfg)
     assert open_fds == set()
+
+
+def test_nginx_cleanup_failures_preserve_the_publication_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    paths, _ = _debian_layout(tmp_path)
+    paths.nginx_site.write_text("original", encoding="utf-8")
+    removed: list[Path] = []
+
+    def fail_publication(*args: object) -> None:
+        raise OSError(errno.EIO, "publication failed")
+
+    def fail_removal(path: Path, **kwargs: object) -> None:
+        removed.append(path)
+        raise OSError(errno.EPERM, "cannot unlink")
+
+    monkeypatch.setattr(os, "replace", fail_publication)
+    monkeypatch.setattr(Path, "unlink", fail_removal)
+    monkeypatch.setattr(shell, "which", lambda name: "/usr/sbin/nginx")
+    monkeypatch.setattr(shell, "nginx_version_output", lambda: "nginx version: nginx/1.26.0")
+    with pytest.raises(system.DeployError, match="publication failed") as exc:
+        system.apply_nginx(make_config(server_name="_", tls_mode="http"), paths)
+    assert isinstance(exc.value.__cause__, OSError)
+    assert len(removed) == 2
+    assert all(str(path) in str(exc.value) for path in removed)
+    assert paths.nginx_site.read_text(encoding="utf-8") == "original"
