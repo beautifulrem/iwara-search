@@ -156,7 +156,7 @@ def _active_filters(
     unmatched_params = {f"q_{k}": ", ".join(v) for k, v in unmatched.items() if v}
     base = {**filters.to_query_dict(), **unmatched_params}
     chips: list[ActiveFilter] = []
-    if filters.title_mode == "any":
+    if filters.title_mode == "any" and filters.has_multi_token_query():
         chips.append(
             {
                 "group": tr("filter.group.keyword"),

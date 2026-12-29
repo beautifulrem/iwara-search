@@ -6,6 +6,8 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Literal
 
+from .utils import split_query_tokens
+
 SortMode = Literal[
     "published_desc",
     "published_asc",
@@ -126,13 +128,18 @@ class SearchFilters:
     max_favorites: int | None = None
     sort: SortMode = DEFAULT_SORT
 
+    def has_multi_token_query(self) -> bool:
+        """Whether ``q`` has at least two keyword tokens where ``title_mode`` matters."""
+
+        return len(split_query_tokens(self.q)) >= 2
+
     def to_query_dict(self) -> dict[str, str]:
         """Serialise to the canonical, minimal query-string form."""
 
         data: dict[str, str] = {}
         if self.q:
             data["q"] = self.q
-        if self.title_mode != "all":
+        if self.title_mode != "all" and self.has_multi_token_query():
             data["title_mode"] = self.title_mode
         for name in ID_FILTER_FIELDS:
             values: list[int] = getattr(self, name)

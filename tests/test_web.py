@@ -713,3 +713,85 @@ def test_dynamic_workbench_unmatched_chips_directory_search_and_pending_detail(
     # 7. HEAD matches GET on canonical 303 redirects
     assert client.head("/?q=", follow_redirects=False).status_code == 303
     assert client.head("/tags?sort=popularity", follow_redirects=False).status_code == 303
+
+
+def test_combobox_error_markup_and_i18n_attributes(client: TestClient) -> None:
+    for lang, expected_err, expected_retry in (
+        ("en", "Couldn&#39;t load suggestions", "Retry"),
+        ("ja", "候補を読み込めませんでした", "再試行"),
+        ("zh-Hans", "无法加载建议", "重试"),
+    ):
+        html = assert_html(client.get("/", params={"lang": lang}))
+        assert f'data-i18n-error="{expected_err}"' in html
+        assert f'data-i18n-retry="{expected_retry}"' in html
+        assert "data-combo-retry" in html
+
+
+def test_detail_taxonomy_uses_active_check_and_x_icons_and_label_attrs(client: TestClient) -> None:
+    html = assert_html(
+        client.get(
+            "/movies/200",
+            params={"lang": "en"},
+            headers={"referer": "http://testserver/?author_any=11&tag_all=31&origin_not=41"},
+        )
+    )
+    # Active include toggles (author 11, tag 31) render #i-check and remove-filter label
+    assert re.search(
+        r'class="tax-chip__op tax-chip__op--inc is-active"[^>]*data-tax-kind="authors"[^>]*data-tax-id="11"'
+        r'[^>]*data-label-inactive="Include Author Eleven"[^>]*data-label-active="Remove filter Author Eleven"'
+        r'[^>]*aria-label="Remove filter Author Eleven"[^>]*>.*?#i-check.*?</a>',
+        html,
+    )
+    assert re.search(
+        r'class="tax-chip__op tax-chip__op--inc tax-chip__op--req is-active"[^>]*data-tax-kind="tags"[^>]*data-tax-id="31"'
+        r'[^>]*data-label-inactive="Require tag Tag Alpha"[^>]*data-label-active="Remove filter Tag Alpha"'
+        r'[^>]*aria-label="Remove filter Tag Alpha"[^>]*>.*?#i-check.*?</a>',
+        html,
+    )
+    # Active exclude toggle (origin 41) renders #i-x and remove-filter label
+    assert re.search(
+        r'class="tax-chip__op tax-chip__op--exc is-active"[^>]*data-tax-kind="origins"[^>]*data-tax-id="41"'
+        r'[^>]*data-label-inactive="Exclude Origin Prime"[^>]*data-label-active="Remove filter Origin Prime"'
+        r'[^>]*aria-label="Remove filter Origin Prime"[^>]*>.*?#i-x.*?</a>',
+        html,
+    )
+    # Inactive character toggle renders #i-plus and #i-minus
+    assert re.search(
+        r'class="tax-chip__op tax-chip__op--inc"[^>]*data-tax-kind="characters"[^>]*data-tax-id="51"[^>]*>.*?#i-plus.*?</a>',
+        html,
+    )
+    assert re.search(
+        r'class="tax-chip__op tax-chip__op--exc"[^>]*data-tax-kind="characters"[^>]*data-tax-id="51"[^>]*>.*?#i-minus.*?</a>',
+        html,
+    )
+
+
+def test_filter_sheet_defaults_and_title_mode_gating(client: TestClient) -> None:
+    # Fresh search: author and tag groups open by default; character, origin, metrics collapsed; title_mode hidden
+    fresh = assert_html(client.get("/", params={"lang": "en"}))
+    assert "data-keyword-mode hidden" in fresh
+    assert 'data-fgroup="entity" data-fgroup-key="author" open' in fresh
+    assert 'data-fgroup="entity" data-fgroup-key="tag" open' in fresh
+    assert 'data-fgroup="entity" data-fgroup-key="character">' in fresh
+    assert 'data-fgroup="entity" data-fgroup-key="origin">' in fresh
+    assert 'data-fgroup="metrics">' in fresh
+
+    # When an active filter exists in another group, only the active group starts open
+    with_char = assert_html(client.get("/", params={"character_any": "51", "lang": "en"}))
+    assert 'data-fgroup="entity" data-fgroup-key="character" open' in with_char
+    assert 'data-fgroup="entity" data-fgroup-key="author">' in with_char
+    assert 'data-fgroup="entity" data-fgroup-key="tag">' in with_char
+
+    # title_mode=any with 0 or 1 token produces no active OR chip and omits title_mode from canonical URL
+    for params in ({"title_mode": "any", "lang": "en"}, {"q": "yelan", "title_mode": "any", "lang": "en"}):
+        html = assert_html(client.get("/", params=params))
+        assert "active-filters" not in html
+        assert "title_mode" not in html.split('rel="canonical"')[1].split(">")[0]
+        assert "data-keyword-mode hidden" in html
+
+    # title_mode=any with >= 2 tokens renders visible keyword mode and active OR chip
+    multi = assert_html(client.get("/", params={"q": "sunrise yelan", "title_mode": "any", "lang": "en"}))
+    assert 'class="sheet__keyword" data-keyword-mode>' in multi
+    assert "active-filters" in multi
+    assert "Match any" in multi
+    assert "title_mode=any" in multi.split('rel="canonical"')[1].split(">")[0]

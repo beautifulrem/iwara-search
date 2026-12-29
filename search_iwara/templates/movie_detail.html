@@ -103,17 +103,9 @@
           <dd>
             {% for item in row["items"] %}
             {% if item.id is not none %}
-            {% set inc_base = tr("workbench.include_tag", name=item.name) if item.is_req else tr("workbench.include_entity", name=item.name) %}
-            {% set inc_label = tr("workbench.remove_filter", name=item.name) if item.include_active else inc_base %}
-            {% set exc_label = tr("workbench.remove_filter", name=item.name) if item.exclude_active else tr("workbench.exclude_entity", name=item.name) %}
             <span class="tax-chip{% if item.is_req %} tax-chip--require{% endif %}{% if item.include_active %} is-included{% elif item.exclude_active %} is-excluded{% endif %}">
               <a class="tax-chip__name" href="{{ item.solo_href }}"{{ item.name|lang_attr }}>{{ item.name }}</a>
-              <a class="tax-chip__op tax-chip__op--inc{% if item.is_req %} tax-chip__op--req{% endif %}{% if item.include_active %} is-active{% endif %}"
-                href="{{ item.include_href }}" data-tax-op="inc" data-tax-kind="{{ item.kind }}" data-tax-id="{{ item.id }}"
-                aria-label="{{ inc_label }}" title="{{ inc_label }}"{% if item.include_active %} aria-current="true"{% endif %}>{{ ui.icon("plus") }}</a>
-              <a class="tax-chip__op tax-chip__op--exc{% if item.exclude_active %} is-active{% endif %}"
-                href="{{ item.exclude_href }}" data-tax-op="exc" data-tax-kind="{{ item.kind }}" data-tax-id="{{ item.id }}"
-                aria-label="{{ exc_label }}" title="{{ exc_label }}"{% if item.exclude_active %} aria-current="true"{% endif %}>{{ ui.icon("minus") }}</a>
+              {{ ui.facet_toggle_ops(item.name, item.include_href, item.exclude_href, item.include_active, item.exclude_active, is_req=item.is_req, base_cls="tax-chip__op", tax_kind=item.kind, tax_id=item.id) }}
             </span>
             {% else %}
             <span class="tax-chip is-static"><span class="tax-chip__name"{{ item.name|lang_attr }}>{{ item.name }}</span></span>
