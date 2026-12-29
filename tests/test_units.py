@@ -99,6 +99,18 @@ def test_filters_round_trip_and_count() -> None:
     }
     assert filters.active_filter_count() == 3
 
+    # title_mode="any" is only serialized when q has at least 2 tokens
+    assert SearchFilters(title_mode="any").to_query_dict() == {}
+    assert SearchFilters(q="miku", title_mode="any").to_query_dict() == {"q": "miku"}
+    assert SearchFilters(q="miku dance", title_mode="any").to_query_dict() == {
+        "q": "miku dance",
+        "title_mode": "any",
+    }
+    assert SearchFilters(q="ミク、ダンス", title_mode="any").to_query_dict() == {
+        "q": "ミク、ダンス",
+        "title_mode": "any",
+    }
+
 
 # --- web query model --------------------------------------------------------------------------
 
