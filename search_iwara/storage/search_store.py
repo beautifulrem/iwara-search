@@ -20,7 +20,14 @@ from ..models import (
     TitleMode,
 )
 from ..utils import clean_text, escape_like, page_count, split_query_tokens
-from .mappers import CARD_COLUMNS, load_cards, load_relations
+from .mappers import (
+    CARD_COLUMNS,
+    ENTITY_STATS_COLUMNS,
+    ENTITY_STATS_JOIN,
+    load_cards,
+    load_relations,
+    row_to_ranking,
+)
 from .search_index import is_cjk
 from .sql import ENTITY_TABLES, SORT_CLAUSES, active_movie_count
 
@@ -661,12 +668,9 @@ class SearchStore:
         meta_rows = self.conn.execute(
             f"""
             SELECT e.id AS internal_id, e.source_site_id AS source_id, e.name,
-                   COALESCE(s.total_views, 0) AS total_views,
-                   COALESCE(s.total_favorites, 0) AS total_favorites,
-                   COALESCE(s.popularity, 0) AS popularity,
-                   COALESCE(s.hot, 0.0) AS hot
+                   {ENTITY_STATS_COLUMNS}
             FROM {table} e
-            LEFT JOIN entity_stats s ON s.kind = ? AND s.source_id = e.source_site_id
+            {ENTITY_STATS_JOIN}
             WHERE e.source_site_id IN ({pin_ph})
             """,
             (kind, *pinned_source_ids),
@@ -697,15 +701,10 @@ class SearchStore:
                 continue
             seen_source_ids.add(sid)
             pinned_rows.append(
-                RankingRow(
+                row_to_ranking(
+                    mrow,
                     kind=kind,
-                    source_id=sid,
-                    name=str(mrow["name"]),
                     movie_count=internal_counts.get(int(mrow["internal_id"]), 0),
-                    total_views=int(mrow["total_views"]),
-                    total_favorites=int(mrow["total_favorites"]),
-                    popularity=int(mrow["popularity"]),
-                    hot=float(mrow["hot"]),
                 )
             )
         return pinned_rows, seen_source_ids
@@ -738,15 +737,12 @@ class SearchStore:
                 arows = self.conn.execute(
                     f"""
                     SELECT e.id AS internal_id, e.source_site_id AS source_id, e.name,
-                           COALESCE(s.total_views, 0) AS total_views,
-                           COALESCE(s.total_favorites, 0) AS total_favorites,
-                           COALESCE(s.popularity, 0) AS popularity,
-                           COALESCE(s.hot, 0.0) AS hot
+                           {ENTITY_STATS_COLUMNS}
                     FROM authors e
-                    LEFT JOIN entity_stats s ON s.kind = 'authors' AND s.source_id = e.source_site_id
+                    {ENTITY_STATS_JOIN}
                     WHERE e.id IN ({a_ph})
                     """,
-                    top_internal,
+                    ("authors", *top_internal),
                 ).fetchall()
                 scored_authors = sorted(
                     arows,
@@ -761,15 +757,10 @@ class SearchStore:
                     if sid in seen_source_ids:
                         continue
                     top_candidates.append(
-                        RankingRow(
+                        row_to_ranking(
+                            r,
                             kind="authors",
-                            source_id=sid,
-                            name=str(r["name"]),
                             movie_count=author_counts[int(r["internal_id"])],
-                            total_views=int(r["total_views"]),
-                            total_favorites=int(r["total_favorites"]),
-                            popularity=int(r["popularity"]),
-                            hot=float(r["hot"]),
                         )
                     )
         else:
@@ -777,13 +768,10 @@ class SearchStore:
             crows = self.conn.execute(
                 f"""
                 SELECT e.source_site_id AS source_id, e.name, COUNT(*) AS cnt,
-                       COALESCE(s.total_views, 0) AS total_views,
-                       COALESCE(s.total_favorites, 0) AS total_favorites,
-                       COALESCE(s.popularity, 0) AS popularity,
-                       COALESCE(s.hot, 0.0) AS hot
+                       {ENTITY_STATS_COLUMNS}
                 FROM {join_table} rel
                 JOIN {table} e ON e.id = rel.{column}
-                LEFT JOIN entity_stats s ON s.kind = ? AND s.source_id = e.source_site_id
+                {ENTITY_STATS_JOIN}
                 WHERE rel.movie_id IN ({id_ph})
                 GROUP BY e.id
                 ORDER BY cnt DESC, popularity DESC, e.name ASC
@@ -795,18 +783,7 @@ class SearchStore:
                 sid = int(r["source_id"])
                 if sid in seen_source_ids:
                     continue
-                top_candidates.append(
-                    RankingRow(
-                        kind=kind,
-                        source_id=sid,
-                        name=str(r["name"]),
-                        movie_count=int(r["cnt"]),
-                        total_views=int(r["total_views"]),
-                        total_favorites=int(r["total_favorites"]),
-                        popularity=int(r["popularity"]),
-                        hot=float(r["hot"]),
-                    )
-                )
+                top_candidates.append(row_to_ranking(r, kind=kind, movie_count=int(r["cnt"])))
 
         remaining = max(0, limit - len(pinned_rows))
         return pinned_rows + top_candidates[:remaining]

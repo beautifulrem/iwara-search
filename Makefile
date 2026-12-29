@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help install fmt lint typecheck jscheck test cov perf e2e check serve sync migrate docker build release
+.PHONY: help install fmt lint typecheck jscheck pre-commit test cov perf e2e check serve sync migrate docker build release
 
 help: ## Show this help
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  \033[36m%-10s\033[0m %s\n", $$1, $$2}'
@@ -20,7 +20,11 @@ typecheck: ## Static types (mypy --strict)
 	uv run mypy
 
 jscheck: ## Type-check the browser scripts (tsc --checkJs, needs Node)
-	npx --yes --package typescript@5.9 tsc -p jsconfig.json
+	@test -x node_modules/.bin/tsc || npm ci
+	npm run typecheck
+
+pre-commit: ## Run all pre-commit hooks on all files
+	uv run pre-commit run --all-files --show-diff-on-failure
 
 test: ## Fast test suite
 	uv run pytest -m "not slow and not e2e" -n auto
@@ -36,7 +40,7 @@ e2e: ## Browser end-to-end + axe accessibility tests
 	uv run playwright install chromium
 	uv run pytest -m e2e
 
-check: lint typecheck jscheck cov ## Everything CI runs except perf/e2e
+check: lint typecheck jscheck pre-commit cov ## Everything CI runs except perf/e2e
 
 serve: ## Development server with auto-reload
 	uv run search-iwara serve --reload --port 8765

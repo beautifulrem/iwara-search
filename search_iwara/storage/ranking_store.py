@@ -15,7 +15,7 @@ from ..models import (
     RankingSort,
 )
 from ..utils import clean_text, escape_like
-from .mappers import CARD_COLUMNS, load_cards
+from .mappers import CARD_COLUMNS, load_cards, row_to_ranking
 from .sql import active_movie_count
 
 RANKING_SORT_CLAUSES: Final[dict[RankingSort, str]] = {
@@ -68,19 +68,7 @@ class RankingStore:
             f"SELECT {RANK_COLUMNS} FROM entity_stats WHERE {where} ORDER BY {order_sql} LIMIT ? OFFSET ?",
             [*params, limit, offset],
         ).fetchall()
-        return [
-            RankingRow(
-                kind=row["kind"],
-                source_id=int(row["source_id"]),
-                name=str(row["name"]),
-                movie_count=int(row["movie_count"]),
-                total_views=int(row["total_views"]),
-                total_favorites=int(row["total_favorites"]),
-                popularity=int(row["popularity"]),
-                hot=float(row["hot"]),
-            )
-            for row in rows
-        ]
+        return [row_to_ranking(row) for row in rows]
 
     def facet_workbench(self, *, limit: int = 5) -> dict[EntityKind, list[RankingRow]]:
         return {kind: self.top(kind, limit=limit) for kind in FACET_KINDS}
