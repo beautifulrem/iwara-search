@@ -36,7 +36,9 @@ from .config import (
 )
 from .render import (
     BACKUP_SERVICE,
+    BACKUP_TIMER,
     SYNC_SERVICE,
+    SYNC_TIMER,
     TIMER_UNITS,
     is_catch_all,
     parse_nginx_version,
@@ -44,6 +46,9 @@ from .render import (
     render_units,
     upstream_host,
 )
+
+_ACTIVE_STATES: Final = frozenset({"active", "activating", "reloading"})
+_STOPPABLE_SERVICE_STATES: Final = frozenset({"active", "activating", "reloading", "deactivating"})
 
 # uv-managed Python and cache live outside /root so the unprivileged service account can
 # execute the venv interpreter (the venv symlinks into this directory).
@@ -77,6 +82,8 @@ def service_env(config: DeployConfig, *, interactive: bool = False) -> dict[str,
     env.update({key: values[key] for key in RUNTIME_ENV_KEYS if values[key]})
     if interactive:
         env["SEARCH_IWARA_LOG_FORMAT"] = "text"
+        # Older installed CLIs ignore this setting but reject the --compress flag.
+        env["SEARCH_IWARA_BACKUP_COMPRESS"] = "1"
     return env
 
 
@@ -687,25 +694,73 @@ def wait_for_health(config: DeployConfig, attempts: int = 15) -> bool:
     return False
 
 
-def apply_install(config: DeployConfig, paths: Paths) -> None:
+def _prepare_release(config: DeployConfig, paths: Paths, *, skip_backup: bool, update: bool) -> None:
+    needs_backup = not skip_backup and Path(config.db_path).exists()
+    # uv installs the project editable. Even git pull can change the code
+    # run by the existing web unit's ExecStartPre on an automatic restart.
+    # Only a first install with an imported database needs a new CLI first.
+    first_install = (
+        not update and not (paths.systemd_dir / WEB_UNIT).exists() and not Path(config.venv_bin).exists()
+    )
+    if needs_backup and not first_install:
+        _pre_upgrade_backup(config)
+    if update:
+        _pull_checkout(config)
+    sync_venv(config)
+    check_service_access(config)
+    if needs_backup and first_install:
+        _pre_upgrade_backup(config)
+
+
+def _restore_stopped_timers(stopped: list[str]) -> None:
+    for timer in stopped:
+        try:
+            shell.run(["systemctl", "start", timer])
+        except (subprocess.CalledProcessError, OSError):
+            with contextlib.suppress(OSError, ValueError):
+                print(f"warning: failed to restore {timer} after deployment failure")
+
+
+def apply_install(
+    config: DeployConfig, paths: Paths, *, skip_backup: bool = False, update: bool = False
+) -> None:
     errors = validate_config(config)
     if errors:
         raise DeployError("invalid configuration:\n  - " + "\n  - ".join(errors))
     os.umask(0o022)
     ensure_service_account(config)
     prepare_directories(config)
-    sync_venv(config)
-    check_service_access(config)
-    write_env_file(paths.env_file, config)
-    write_units(config, paths)
-    shell.run(["systemctl", "daemon-reload"])
-    active, _ = shell.systemctl_state(WEB_UNIT)
-    if active in {"active", "activating", "reloading"}:
-        shell.run(["systemctl", "stop", WEB_UNIT])
+    stopped_timers: list[str] = []
+    try:
+        for timer, service in ((SYNC_TIMER, SYNC_SERVICE), (BACKUP_TIMER, BACKUP_SERVICE)):
+            timer_active, _ = shell.systemctl_state(timer)
+            if timer_active in _ACTIVE_STATES:
+                shell.run(["systemctl", "stop", timer])
+                stopped_timers.append(timer)
+            service_active, _ = shell.systemctl_state(service)
+            if service_active in _STOPPABLE_SERVICE_STATES:
+                shell.run(["systemctl", "stop", service])
+        _prepare_release(config, paths, skip_backup=skip_backup, update=update)
+        write_env_file(paths.env_file, config)
+        write_units(config, paths)
+        shell.run(["systemctl", "daemon-reload"])
+        web_active, _ = shell.systemctl_state(WEB_UNIT)
+        if web_active in _STOPPABLE_SERVICE_STATES:
+            shell.run(["systemctl", "stop", WEB_UNIT])
+    except BaseException:
+        _restore_stopped_timers(stopped_timers)
+        raise
+
+    # An incomplete migration is the one point at which scheduled writers and
+    # backup rotation must stay paused until an operator verifies the database.
     migrate_database(config)
-    shell.run(["systemctl", "enable", WEB_UNIT, *TIMER_UNITS])
-    shell.run(["systemctl", "restart", WEB_UNIT])
-    shell.run(["systemctl", "restart", *TIMER_UNITS])
+    try:
+        shell.run(["systemctl", "enable", WEB_UNIT, *TIMER_UNITS])
+        shell.run(["systemctl", "restart", WEB_UNIT])
+        shell.run(["systemctl", "restart", *TIMER_UNITS])
+    except BaseException:
+        _restore_stopped_timers(stopped_timers)
+        raise
     apply_nginx(config, paths)
     if wait_for_health(config):
         print(f"Health check OK: {WEB_UNIT} answers /healthz")
@@ -713,8 +768,29 @@ def apply_install(config: DeployConfig, paths: Paths) -> None:
         print(f"warning: /healthz did not answer yet; check `journalctl -u {WEB_UNIT} -e`")
 
 
-def update_deployment(config: DeployConfig, paths: Paths) -> None:
-    """git pull --ff-only -> uv sync -> migrate -> re-render units -> restart."""
+def update_deployment(config: DeployConfig, paths: Paths, *, skip_backup: bool = False) -> None:
+    """Back up with the installed release before changing the live checkout or venv."""
+    apply_install(config, paths, skip_backup=skip_backup, update=True)
+
+
+def _pre_upgrade_backup(config: DeployConfig) -> None:
+    print("Taking pre-upgrade database backup...")
+    try:
+        code = backup_now(config)
+    except (FileNotFoundError, PermissionError) as exc:
+        raise DeployError(
+            f"Cannot run the installed backup command {config.venv_bin} as {config.service_user}. "
+            "Repair the installed release or take a verified backup separately before retrying "
+            "with --skip-backup."
+        ) from exc
+    if code != 0:
+        raise DeployError(
+            f"pre-upgrade backup failed (exit {code}); aborting before migration "
+            "(pass --skip-backup to bypass)"
+        )
+
+
+def _pull_checkout(config: DeployConfig) -> None:
     app_dir = Path(config.app_dir)
     if (app_dir / ".git").exists():
         owner = pwd.getpwuid(app_dir.stat().st_uid)
@@ -728,13 +804,12 @@ def update_deployment(config: DeployConfig, paths: Paths) -> None:
         )
     else:
         print(f"{app_dir} is not a git checkout; skipping git pull.")
-    apply_install(config, paths)
 
 
 def backup_now(config: DeployConfig) -> int:
     code = run_service_command(
         config,
-        ["db", "backup", "--compress", "--dest", config.backup_dir, "--keep", str(config.backup_keep)],
+        ["db", "backup", "--dest", config.backup_dir, "--keep", str(config.backup_keep)],
         interactive=True,
     )
     print("Backup finished." if code == 0 else f"Backup failed (exit {code}).")

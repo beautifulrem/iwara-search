@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
@@ -64,28 +64,46 @@ def default_mmap_bytes(
     return 256 * _MIB
 
 
-def connect(db_path: Path, *, readonly: bool = False) -> sqlite3.Connection:
-    """Open a tuned connection in autocommit mode (transactions are explicit, see below)."""
+def connect(
+    db_path: Path,
+    *,
+    readonly: bool = False,
+    check_existing: Callable[[sqlite3.Connection], None] | None = None,
+) -> sqlite3.Connection:
+    """Open a tuned connection. An existing-file check runs before any journal changes."""
 
-    if not readonly:
+    database: Path | str = db_path
+    if check_existing is not None:
+        # Use SQLite's open mode instead of a separate exists() check. A missing
+        # file must stay missing even if a restore races with a scheduled sync.
+        database = db_path.resolve().as_uri() + "?mode=rw"
+    elif not readonly:
         db_path.parent.mkdir(parents=True, exist_ok=True)
     elif not db_path.exists():
         raise StorageError(f"database {db_path} does not exist; run `search-iwara db migrate` first")
-    connection = sqlite3.connect(db_path, timeout=10.0, isolation_level=None, check_same_thread=False)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys = ON")
-    connection.execute("PRAGMA busy_timeout = 10000")
-    connection.execute("PRAGMA temp_store = MEMORY")
-    # Page cache per connection: 32 MB for the writer, 8 MB for each read-only web thread
-    # (the pages themselves are shared through mmap, so small per-thread caches suffice).
-    connection.execute(f"PRAGMA cache_size = {-8000 if readonly else -32000}")
-    connection.execute(f"PRAGMA mmap_size = {default_mmap_bytes()}")
-    if readonly:
-        connection.execute("PRAGMA query_only = ON")
-    else:
-        connection.execute("PRAGMA journal_mode = WAL")
-        connection.execute("PRAGMA synchronous = NORMAL")
-        connection.execute(f"PRAGMA journal_size_limit = {WAL_JOURNAL_SIZE_LIMIT_BYTES}")
+    connection = sqlite3.connect(
+        database, uri=check_existing is not None, timeout=10.0, isolation_level=None, check_same_thread=False
+    )
+    try:
+        connection.row_factory = sqlite3.Row
+        if check_existing is not None:
+            check_existing(connection)
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("PRAGMA busy_timeout = 10000")
+        connection.execute("PRAGMA temp_store = MEMORY")
+        # Page cache per connection: 32 MB for the writer, 8 MB for each read-only web thread
+        # (the pages themselves are shared through mmap, so small per-thread caches suffice).
+        connection.execute(f"PRAGMA cache_size = {-8000 if readonly else -32000}")
+        connection.execute(f"PRAGMA mmap_size = {default_mmap_bytes()}")
+        if readonly:
+            connection.execute("PRAGMA query_only = ON")
+        else:
+            connection.execute("PRAGMA journal_mode = WAL")
+            connection.execute("PRAGMA synchronous = NORMAL")
+            connection.execute(f"PRAGMA journal_size_limit = {WAL_JOURNAL_SIZE_LIMIT_BYTES}")
+    except BaseException:
+        connection.close()
+        raise
     return connection
 
 

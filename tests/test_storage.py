@@ -452,6 +452,52 @@ def test_migrate_rejects_newer_schema_with_rollback_guidance(db_path: Path) -> N
         connection.close()
 
 
+def test_migrate_rechecks_user_version_inside_transaction(
+    db_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from search_iwara.storage import migrations as migrations_mod
+
+    conn1 = connect(db_path)
+    conn2 = connect(db_path)
+    try:
+        real_current_version = migrations_mod.current_version
+        calls = 0
+
+        def race_on_first_read(conn: sqlite3.Connection) -> int:
+            nonlocal calls
+            version = real_current_version(conn)
+            calls += 1
+            if calls == 1 and conn is conn1:
+                # Simulate another process migrating the database to SCHEMA_VERSION before BEGIN IMMEDIATE
+                assert migrate(conn2) == SCHEMA_VERSION
+            return version
+
+        monkeypatch.setattr(migrations_mod, "current_version", race_on_first_read)
+        assert migrate(conn1) == 0
+        assert real_current_version(conn1) == SCHEMA_VERSION
+
+        # Also cover racing against a newer schema version written before BEGIN IMMEDIATE
+        future = SCHEMA_VERSION + 1
+        conn2.execute(f"PRAGMA user_version = {SCHEMA_VERSION - 1}")
+        future_calls = 0
+
+        def race_to_future(conn: sqlite3.Connection) -> int:
+            nonlocal future_calls
+            version = real_current_version(conn)
+            future_calls += 1
+            if future_calls == 1 and conn is conn1:
+                conn2.execute(f"PRAGMA user_version = {future}")
+            return version
+
+        monkeypatch.setattr(migrations_mod, "current_version", race_to_future)
+        with pytest.raises(SchemaVersionError):
+            migrate(conn1)
+        assert real_current_version(conn1) == future
+    finally:
+        conn1.close()
+        conn2.close()
+
+
 def test_migrates_legacy_database_and_sanitises_urls(tmp_path: Path):
     """A 0.1.x database (no user_version, title-only FTS, unsafe URL) upgrades in place."""
 
@@ -968,3 +1014,19 @@ def test_facets_and_rankings_shared_mapper_defaults_and_pagination(store: CrawlS
     assert page1 == all_authors[:2]
     assert page2 == all_authors[2:]
     assert rankings.top("authors", limit=10, sort="movies")[0].source_id == 10
+
+
+@pytest.mark.parametrize("readonly", [True, False])
+def test_connect_closes_handle_on_pragma_failure(tmp_path: Path, readonly: bool) -> None:
+    from unittest.mock import patch
+
+    db = tmp_path / "invalid.sqlite3"
+    db.write_bytes(b"not a sqlite database")
+    opened = sqlite3.connect(db)
+    try:
+        with patch("sqlite3.connect", return_value=opened), pytest.raises(sqlite3.DatabaseError):
+            connect(db, readonly=readonly)
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            opened.execute("SELECT 1")
+    finally:
+        opened.close()

@@ -53,7 +53,11 @@ class CrawlStore:
     @classmethod
     def open(cls, db_path: Path) -> Self:
         connection = connect(db_path)
-        migrate(connection)
+        try:
+            migrate(connection)
+        except BaseException:
+            connection.close()
+            raise
         return cls(connection)
 
     def close(self) -> None:

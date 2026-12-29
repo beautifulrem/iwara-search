@@ -90,6 +90,69 @@ def test_db_migrate_schema_mismatch_exits_cleanly_without_modifying_db(tmp_path:
     assert hashlib.sha256(db.read_bytes()).hexdigest() == before_sha256
 
 
+def test_db_migrate_schema_mismatch_caught_after_lock_acquisition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "db.sqlite3"
+    code, _ = invoke("db", "migrate", "--db-path", str(db))
+    assert code == 0
+
+    future = SCHEMA_VERSION + 1
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute(f"PRAGMA user_version = {future}")
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Simulate DB appearing below target schema during the read-only peek, then newer under the lock
+    monkeypatch.setattr(cli, "_peek_schema_version", lambda _path: SCHEMA_VERSION - 1)
+    result = runner.invoke(cli.app, ["db", "migrate", "--db-path", str(db)])
+    assert result.exit_code == cli.EXIT_FAILURES
+    assert "Traceback" not in result.stderr
+    assert f"v{future}" in result.stderr
+    assert "restore a backup" in result.stderr
+
+
+def test_db_migrate_busy_db_at_and_below_target_schema(tmp_path: Path) -> None:
+    # 1. Busy DB already at target schema succeeds without contending on sync_lock (web ExecStartPre)
+    current_db = tmp_path / "current.sqlite3"
+    code, _ = invoke("db", "migrate", "--db-path", str(current_db))
+    assert code == 0
+    with sync_lock(current_db):
+        code, output = invoke("db", "migrate", "--db-path", str(current_db))
+    assert code == 0
+    assert "0 migration(s)" in output
+
+    # 2. Busy DB below target schema exits with EXIT_LOCKED (75) and migrates once released
+    older_db = tmp_path / "older.sqlite3"
+    code, _ = invoke("db", "migrate", "--db-path", str(older_db))
+    assert code == 0
+    conn = sqlite3.connect(older_db)
+    try:
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION - 1}")
+        conn.commit()
+    finally:
+        conn.close()
+
+    with sync_lock(older_db):
+        locked_code, locked_out = invoke("db", "migrate", "--db-path", str(older_db))
+    assert locked_code == cli.EXIT_LOCKED
+    assert "another sync is running" in locked_out
+
+    code, output = invoke("db", "migrate", "--db-path", str(older_db))
+    assert code == 0
+    assert "1 migration(s)" in output
+
+    # 3. Missing (brand-new) DB also requires the write lock before creating and migrating
+    fresh_db = tmp_path / "fresh.sqlite3"
+    with sync_lock(fresh_db):
+        fresh_locked_code, fresh_locked_out = invoke("db", "migrate", "--db-path", str(fresh_db))
+    assert fresh_locked_code == cli.EXIT_LOCKED
+    assert "another sync is running" in fresh_locked_out
+    assert not fresh_db.exists()
+
+
 def test_db_backup_rotates(tmp_path: Path) -> None:
     db = tmp_path / "db.sqlite3"
     invoke("db", "migrate", "--db-path", str(db))
@@ -164,6 +227,144 @@ def test_sync_latest_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     code, output = invoke("sync", "latest", "--db-path", str(tmp_path / "db.sqlite3"), "--stable-pages", "1")
     assert code == 0, output
     assert "new=3" in output
+
+
+@pytest.mark.parametrize("mode", ["latest", "full"])
+def test_no_migrate_never_runs_migrations_on_the_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    db_path = tmp_path / "catalogue #1?.sqlite3"
+    assert invoke("db", "migrate", "--db-path", str(db_path))[0] == 0
+    install_client(monkeypatch, FakeClient([2, 1]))
+
+    def unexpected_migration(_connection: sqlite3.Connection) -> None:
+        pytest.fail("a scheduled sync must never run migrations")
+
+    monkeypatch.setattr("search_iwara.storage.crawl_store.migrate", unexpected_migration)
+    code, output = invoke("sync", mode, "--no-migrate", "--db-path", str(db_path), "--max-pages", "1")
+    assert code == 0, output
+    assert "new=2" in output
+
+
+def test_no_migrate_cannot_recreate_a_database_removed_during_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "existing.sqlite3"
+    assert invoke("db", "migrate", "--db-path", str(db_path))[0] == 0
+    original_connect = sqlite3.connect
+
+    def remove_before_open(*args: object, **kwargs: object) -> sqlite3.Connection:
+        db_path.unlink()
+        return original_connect(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(sqlite3, "connect", remove_before_open)
+    code, _ = invoke("sync", "latest", "--no-migrate", "--db-path", str(db_path))
+    assert code == cli.EXIT_FAILURES
+    assert not db_path.exists()
+
+
+def test_no_migrate_does_not_enable_wal_on_rejected_schema(tmp_path: Path) -> None:
+    db_path = tmp_path / "old.sqlite3"
+    connection = sqlite3.connect(db_path)
+    try:
+        connection.execute("PRAGMA journal_mode=DELETE")
+        connection.execute("PRAGMA user_version=1")
+    finally:
+        connection.close()
+    original = db_path.read_bytes()
+    code, _ = invoke("sync", "latest", "--no-migrate", "--db-path", str(db_path))
+    assert code == cli.EXIT_FAILURES
+    assert db_path.read_bytes() == original
+
+
+def test_sync_latest_no_migrate_protects_old_missing_and_newer_schemas(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class NeverCalledClient(FakeClient):
+        async def fetch_listing_page(self, page: int) -> ListingPage:
+            raise AssertionError("network must not be called when schema check fails")
+
+    # 1. Old-schema DB: --no-migrate fails without touching the DB file
+    old_db = tmp_path / "old.sqlite3"
+    code, _ = invoke("db", "migrate", "--db-path", str(old_db))
+    assert code == 0
+    conn = sqlite3.connect(old_db)
+    try:
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION - 1}")
+        conn.commit()
+    finally:
+        conn.close()
+    old_sha = hashlib.sha256(old_db.read_bytes()).hexdigest()
+
+    install_client(monkeypatch, NeverCalledClient([]))
+    result = runner.invoke(cli.app, ["sync", "latest", "--no-migrate", "--db-path", str(old_db)])
+    assert result.exit_code == cli.EXIT_FAILURES
+    assert "--no-migrate" in result.stderr
+    assert "db migrate" in result.stderr
+    assert hashlib.sha256(old_db.read_bytes()).hexdigest() == old_sha
+    check_conn = sqlite3.connect(old_db)
+    try:
+        assert check_conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION - 1
+    finally:
+        check_conn.close()
+
+    # 2. Schema check runs under sync_lock: locked old DB exits EXIT_LOCKED (75)
+    with sync_lock(old_db):
+        locked_code, _ = invoke("sync", "latest", "--no-migrate", "--db-path", str(old_db))
+    assert locked_code == cli.EXIT_LOCKED
+
+    # 3. Missing DB: --no-migrate fails without creating the file
+    missing_db = tmp_path / "missing.sqlite3"
+    missing_res = runner.invoke(cli.app, ["sync", "latest", "--no-migrate", "--db-path", str(missing_db)])
+    assert missing_res.exit_code == cli.EXIT_FAILURES
+    assert not missing_db.exists()
+
+    # 4. Corrupt/unreadable DB: --no-migrate fails cleanly
+    corrupt_db = tmp_path / "corrupt.sqlite3"
+    corrupt_db.write_bytes(b"not a sqlite database")
+    corrupt_res = runner.invoke(cli.app, ["sync", "latest", "--no-migrate", "--db-path", str(corrupt_db)])
+    assert corrupt_res.exit_code == cli.EXIT_FAILURES
+    assert "cannot inspect database schema" in corrupt_res.stderr
+    assert "Traceback" not in corrupt_res.stderr
+
+    # 5. Newer-schema DB: --no-migrate and normal sync both exit cleanly with rollback guidance
+    future_db = tmp_path / "future.sqlite3"
+    code, _ = invoke("db", "migrate", "--db-path", str(future_db))
+    assert code == 0
+    conn = sqlite3.connect(future_db)
+    try:
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
+        conn.commit()
+    finally:
+        conn.close()
+    future_sha = hashlib.sha256(future_db.read_bytes()).hexdigest()
+    for extra_args in (["--no-migrate"], []):
+        future_res = runner.invoke(cli.app, ["sync", "latest", *extra_args, "--db-path", str(future_db)])
+        assert future_res.exit_code == cli.EXIT_FAILURES
+        assert "restore a backup" in future_res.stderr
+        assert "Traceback" not in future_res.stderr
+        assert hashlib.sha256(future_db.read_bytes()).hexdigest() == future_sha
+
+    # 6. Current-schema DB: --no-migrate succeeds normally
+    current_db = tmp_path / "current.sqlite3"
+    code, _ = invoke("db", "migrate", "--db-path", str(current_db))
+    assert code == 0
+    install_client(monkeypatch, FakeClient([2, 1]))
+    code, output = invoke(
+        "sync", "latest", "--no-migrate", "--db-path", str(current_db), "--stable-pages", "1"
+    )
+    assert code == 0, output
+    assert "new=2" in output
+
+    # 7. Normal manual sync (without --no-migrate) still migrates an old-schema DB
+    install_client(monkeypatch, FakeClient([1]))
+    code, output = invoke("sync", "latest", "--db-path", str(old_db), "--stable-pages", "1")
+    assert code == 0, output
+    check_conn = sqlite3.connect(old_db)
+    try:
+        assert check_conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+    finally:
+        check_conn.close()
 
 
 def test_sync_full_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -285,8 +486,6 @@ def test_db_suppress_unsuppress_and_reindex(tmp_path: Path) -> None:
     assert "verified=True" in out
 
     # All write-mutating db commands exit cleanly with EXIT_LOCKED (75) when sync_lock is held
-    from search_iwara.services import sync_lock
-
     with sync_lock(db_file):
         for subcmd in (
             ["db", "refresh", "--db-path", str(db_file)],
@@ -294,5 +493,6 @@ def test_db_suppress_unsuppress_and_reindex(tmp_path: Path) -> None:
             ["db", "suppress", "105", "--db-path", str(db_file)],
             ["db", "unsuppress", "102", "--db-path", str(db_file)],
         ):
-            locked_code, _ = invoke(*subcmd)
+            locked_code, locked_out = invoke(*subcmd)
             assert locked_code == cli.EXIT_LOCKED, subcmd
+            assert "another sync is running" in locked_out, subcmd

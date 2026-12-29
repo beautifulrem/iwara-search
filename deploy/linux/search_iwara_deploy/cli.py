@@ -78,6 +78,12 @@ def build_parser() -> argparse.ArgumentParser:
         target.add_argument("--systemd-dir", type=Path)
         target.add_argument("--nginx-site", type=Path, help="path of the rendered nginx site file")
         target.add_argument("--nginx-enabled", type=Path, help="sites-enabled symlink path (Debian layout)")
+        if name in {"install", "update"}:
+            target.add_argument(
+                "--skip-backup",
+                action="store_true",
+                help="skip the pre-upgrade database backup before migrating",
+            )
         if name == "render":
             target.add_argument("--output", type=Path, required=True, help="directory for the rendered files")
     return parser
@@ -150,7 +156,7 @@ def run_manual_sync(config: DeployConfig, *, full: bool) -> int:
     return code
 
 
-def interactive_install(config: DeployConfig, paths: Paths) -> None:
+def interactive_install(config: DeployConfig, paths: Paths, *, skip_backup: bool = False) -> None:
     config = prompts.prompt_install_settings(config)
     system.print_config_summary(config)
     errors = validate_config(config)
@@ -158,7 +164,7 @@ def interactive_install(config: DeployConfig, paths: Paths) -> None:
         print("Invalid configuration:\n  - " + "\n  - ".join(errors))
         return
     if prompts.confirm("Apply this installation?"):
-        system.apply_install(config, paths)
+        system.apply_install(config, paths, skip_backup=skip_backup)
         print("\nInstallation complete.")
         system.show_status(load_config(paths)[0], paths)
 
@@ -189,7 +195,7 @@ MENU: Final[dict[str, tuple[str, Action]]] = {
     "4": ("Run sync latest now", lambda config, _: run_manual_sync(config, full=False)),
     "5": ("Run sync full now", lambda config, _: run_manual_sync(config, full=True)),
     "6": ("Back up the database now", lambda config, _: system.backup_now(config)),
-    "7": ("Update (git pull, uv sync, migrate, restart)", redeploy),
+    "7": ("Update (git pull, uv sync, backup, migrate, restart)", redeploy),
     "8": ("Restart web service", restart),
 }
 
@@ -249,12 +255,12 @@ def main(argv: list[str] | None = None) -> None:
     elif args.command == "install":
         config = config_from_install_args(args, paths)
         if args.non_interactive:
-            system.apply_install(config, paths)
+            system.apply_install(config, paths, skip_backup=args.skip_backup)
             system.print_config_summary(config)
         else:
-            interactive_install(config, paths)
+            interactive_install(config, paths, skip_backup=args.skip_backup)
     elif args.command == "update":
-        system.update_deployment(load_config(paths)[0], paths)
+        system.update_deployment(load_config(paths)[0], paths, skip_backup=args.skip_backup)
     elif args.command == "backup":
         raise SystemExit(system.backup_now(load_config(paths)[0]))
     elif args.command == "status":

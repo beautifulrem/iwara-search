@@ -115,9 +115,17 @@ Non-interactive subcommands:
 
 ```bash
 sudo ./deploy/linux/manage.py status
-sudo ./deploy/linux/manage.py update    # git pull --ff-only -> uv sync -> db migrate -> re-render -> restart
+sudo ./deploy/linux/manage.py update
 sudo ./deploy/linux/manage.py backup
 ```
+
+When an existing database is present, `install` and `update` pause scheduled jobs and take a verified backup before replacing the configuration, stopping the web service and migrating. On a managed host, `update` uses the installed CLI **before** `git pull` or `uv sync` so that an automatic web restart after a failed backup still runs the previous release. A first install with an imported database builds its CLI before the backup. Use `--skip-backup` only if you have already verified a suitable snapshot. Stop any manually launched sync or backup jobs before upgrading.
+
+If the backup fails, the old web process keeps serving and the installer restarts only timers it stopped. Fix the backup error and retry the update. Take a verified backup yourself before manually replacing the checkout or virtual environment. The systemd sync job uses `--no-migrate` and refuses to run on a missing or incompatible schema. The web unit and manual sync commands can migrate the database at startup.
+
+If the installed executable or its interpreter is missing, repair the existing release first. Alternatively, create and verify a separate SQLite online backup before retrying with `--skip-backup`. Never copy an open database without accounting for its WAL.
+
+If stopping the web service fails, or if restarting services fails after a successful migration, the installer attempts to resume the timers it paused. A failed migration leaves scheduled jobs stopped. Verify the database and fix the migration or restore a compatible backup before rerunning the deployment.
 
 ### Deployment Environment Variables
 
