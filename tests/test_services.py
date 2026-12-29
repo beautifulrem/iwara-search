@@ -641,13 +641,18 @@ def test_sync_latest_replay_respects_max_pages_and_consecutive_failures(store: C
     assert summary.failed_pages == 3
 
 
-def test_sync_latest_replay_aborts_on_parser_drift_and_robots_unavailable(store: CrawlStore):
+@pytest.mark.parametrize("during_fetch", [False, True])
+def test_sync_latest_replay_aborts_on_parser_drift_and_robots_unavailable(
+    store: CrawlStore, during_fetch: bool
+):
     ids = list(range(24, 0, -1))
     latest(store, FakeClient(ids, failing_pages={5}), stable_page_limit=2)
 
     class ReplayDriftClient(FakeClient):
         async def fetch_listing_page(self, page: int) -> ListingPage:
             if page == 5:
+                if during_fetch:
+                    raise ParserDriftError("listing layout changed")
                 return ListingPage(page, self.last_page, [])  # triggers ParserDriftError in _persist_listing
             return await super().fetch_listing_page(page)
 
@@ -655,6 +660,14 @@ def test_sync_latest_replay_aborts_on_parser_drift_and_robots_unavailable(store:
     with pytest.raises(SyncAbortedError, match="parser drift"):
         latest(store, ReplayDriftClient(ids), stable_page_limit=2)
     assert runs(store)[-1] == ("latest", "failed")
+
+    failure = store.conn.execute(
+        "SELECT attempts, error_type FROM crawl_errors WHERE entity_type = 'listing' AND entity_id = '5'"
+    ).fetchone()
+    assert tuple(failure) == (2, "ParserDriftError")
+    # The immediate next run can reach its detail backlog instead of aborting on the same page.
+    assert store.retryable_failed_listing_pages(max_attempts=OPTIONS.detail_max_attempts) == []
+    assert latest(store, ReplayDriftClient(ids), stable_page_limit=2).clean
 
     class ReplayRobotsClient(FakeClient):
         async def fetch_listing_page(self, page: int) -> ListingPage:
@@ -851,7 +864,7 @@ def test_sync_latest_interrupted_replay_recovers_pending_details_safely(store: C
 
         service = SyncService(store, CancelClient(ids), options)
         task = asyncio.create_task(service.sync_latest(stable_page_limit=2))
-        await persisted.wait()
+        await asyncio.wait_for(persisted.wait(), timeout=5)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -868,3 +881,28 @@ def test_sync_latest_interrupted_replay_recovers_pending_details_safely(store: C
     assert post_cancel_client.page_calls == [1, 2]
     assert sorted(post_cancel_client.detail_calls) == [7, 8, 9]
     assert {9, 8, 7} <= detailed_ids(store)
+
+
+def test_replay_defers_failed_details_to_the_retry_queue(store: CrawlStore):
+    ids = list(range(24, 0, -1))
+    client = FakeClient(
+        ids,
+        failing_pages={4},
+        failing_details={i: RetriesExhaustedError("u", 3, "timeout") for i in (12, 11, 10)},
+    )
+    latest(store, client, stable_page_limit=2)
+
+    # Page 4 is due. On its overlap page, 12 is backed off, 11 capped and 10 due.
+    store.conn.execute("UPDATE crawl_errors SET next_retry_at = '2000-01-01T00:00:00+00:00'")
+    store.conn.execute(
+        "UPDATE crawl_errors SET next_retry_at = '2099-01-01T00:00:00+00:00' WHERE entity_id = '12'"
+    )
+    store.conn.execute(
+        "UPDATE crawl_errors SET attempts = ? WHERE entity_id = '11'", (OPTIONS.detail_max_attempts,)
+    )
+    healed = FakeClient(ids)
+    summary = latest(store, healed, stable_page_limit=2)
+    assert summary.clean
+    assert healed.page_calls == [1, 2, 4, 5]
+    assert sorted(healed.detail_calls) == [10, 13, 14, 15]
+    assert {row[0] for row in store.conn.execute("SELECT entity_id FROM crawl_errors")} == {"11", "12"}

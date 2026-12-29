@@ -567,6 +567,23 @@ class CrawlStore:
         ).fetchall()
         return [int(row["source_site_id"]) for row in rows]
 
+    def without_detail_errors(self, source_ids: list[int]) -> list[int]:
+        """Keep listing order, deferring recorded failures to the retry queue."""
+
+        if not source_ids:
+            return []
+        placeholders = ", ".join("?" * len(source_ids))
+        rows = self.conn.execute(
+            f"""
+            SELECT entity_id FROM crawl_errors
+            WHERE entity_type = 'movie' AND operation = 'detail'
+              AND entity_id IN ({placeholders})
+            """,
+            [str(source_id) for source_id in source_ids],
+        )
+        failed = {row["entity_id"] for row in rows}
+        return [source_id for source_id in source_ids if str(source_id) not in failed]
+
     def pending_detail_ids(self, *, limit: int) -> list[int]:
         """Active movies never detailed yet that have no recorded detail error."""
 

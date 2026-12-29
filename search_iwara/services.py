@@ -612,7 +612,12 @@ class SyncService:
         succeeded = False
         try:
             listing = await self.client.fetch_listing_page(page)
-        except (ParserDriftError, RobotsUnavailableError):
+            ids, _ = self._persist_listing(listing, summary)
+        except ParserDriftError as exc:
+            # Record backoff before aborting so one bad replay cannot block every subsequent run.
+            self._record_page_failure(page, exc, summary)
+            raise
+        except RobotsUnavailableError:
             raise
         except CrawlerError as exc:
             self._record_page_failure(page, exc, summary)
@@ -622,8 +627,8 @@ class SyncService:
         else:
             succeeded = True
             consecutive_failures = 0
-            ids, _ = self._persist_listing(listing, summary)
-            await pipeline.submit(ids)
+            # The retry backlog handles eligible failures after all replay pages.
+            await pipeline.submit(self.store.without_detail_errors(ids))
             known_last_page = listing.last_page
         if progress is not None:
             progress.on_page_done(
