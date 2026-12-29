@@ -313,7 +313,12 @@ def _rollback_nginx_changes(
                 os.replace(rollback_tmp, site_target)
                 rollback_tmp = None
         except OSError as rb_exc:
-            recovery_errors.append(f"site restore failed: {rb_exc}")
+            message = f"site restore failed: {rb_exc}"
+            if rollback_tmp is not None:
+                # This may be the only copy of the previously working site.
+                message += f". Previous site retained at {rollback_tmp}"
+                rollback_tmp = None
+            recovery_errors.append(message)
     if nginx_enabled is not None and enabled_changed:
         try:
             _restore_enabled_link(nginx_enabled, previous_enabled_target)

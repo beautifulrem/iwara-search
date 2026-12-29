@@ -302,10 +302,20 @@ def test_apply_nginx_rollback_succeeds_without_writes_when_disk_is_full(
     assert sorted(p.name for p in paths.nginx_site.parent.iterdir()) == ["default", "search-iwara.conf"]
 
 
+@pytest.mark.parametrize("use_copy", [False, True])
 def test_apply_nginx_rollback_restores_default_link_even_if_site_rollback_fails(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_copy: bool
 ):
     paths, default_link = _debian_layout(tmp_path)
+    assert paths.nginx_enabled is not None
+    previous_link = Path("../sites-available/default")
+    paths.nginx_enabled.symlink_to(previous_link)
+    if use_copy:
+
+        def refuse_link(*args: object, **kwargs: object) -> None:
+            raise OSError(errno.EOPNOTSUPP, "hard links unavailable")
+
+        monkeypatch.setattr(os, "link", refuse_link)
     original_site = "# previous working site\nserver { listen 80; }\n"
     paths.nginx_site.write_text(original_site, encoding="utf-8")
     paths.nginx_site.chmod(0o644)
@@ -334,9 +344,12 @@ def test_apply_nginx_rollback_restores_default_link_even_if_site_rollback_fails(
         system.apply_nginx(make_config(server_name="_", tls_mode="http"), paths)
     assert isinstance(exc_info.value.__cause__, subprocess.CalledProcessError)
 
-    # Stock default link was still restored and leftover rollback temp file was cleaned up.
+    # Recover both links independently, and keep the old site for manual recovery.
     assert default_link.is_symlink()
-    assert sorted(p.name for p in paths.nginx_site.parent.iterdir()) == ["default", "search-iwara.conf"]
+    assert paths.nginx_enabled.readlink() == previous_link
+    [backup] = paths.nginx_site.parent.glob(".search-iwara.conf.*.tmp")
+    assert str(backup) in str(exc_info.value)
+    assert backup.read_text(encoding="utf-8") == original_site
 
 
 def test_apply_nginx_first_install_rejection_leaves_no_dangling_link(
