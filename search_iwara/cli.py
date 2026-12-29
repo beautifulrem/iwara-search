@@ -52,7 +52,7 @@ from .services import (
     SyncSummary,
     sync_lock,
 )
-from .storage import SCHEMA_VERSION, CrawlStore, connect, migrate
+from .storage import SCHEMA_VERSION, CrawlStore, SchemaVersionError, connect, migrate
 from .storage.migrations import current_version
 
 EXIT_FAILURES = 1
@@ -376,6 +376,9 @@ def db_migrate(db_path: DbPathOption = None) -> None:
                     connection.execute("VACUUM")
             with contextlib.suppress(sqlite3.Error):
                 connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except SchemaVersionError as exc:
+        logger.error("%s", exc)
+        raise typer.Exit(EXIT_FAILURES) from exc
     finally:
         connection.close()
     typer.echo(f"schema v{SCHEMA_VERSION} ({applied} migration(s) applied) at {settings.db_path}")
