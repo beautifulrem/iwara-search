@@ -225,13 +225,16 @@ keys = ("APP_DIR", "SEARCH_IWARA_DB", "SEARCH_IWARA_HOST", "SEARCH_IWARA_PORT",
         "SEARCH_IWARA_SERVICE_USER", "SEARCH_IWARA_SERVICE_GROUP")
 values = {}
 for line in Path("/etc/search-iwara/search-iwara.env").read_text(encoding="utf-8").splitlines():
-    key, _, raw = line.partition("=")
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#") or "=" not in stripped:
+        continue
+    key, raw = stripped.split("=", 1)
+    key = key.strip()
     if key in keys:
         fields = shlex.split(raw)
-        if len(fields) == 1 and fields[0]:
-            values[key] = fields[0]
-        elif raw.strip():
+        if len(fields) != 1 or not fields[0] or any(ch.isspace() for ch in fields[0]):
             raise SystemExit(f"Check {key} before restoring")
+        values[key] = fields[0]
 
 # Older installations may store the account only in the web unit.
 user, group = keys[-2:]
