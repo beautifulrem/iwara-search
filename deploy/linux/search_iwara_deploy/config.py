@@ -258,7 +258,23 @@ def render_env_file(config: DeployConfig) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _stage_text_file(path: Path, content: str, *, mode: int) -> Path:
+def resolve_write_target(path: Path) -> Path:
+    """Resolve an existing symlink destination so atomic replacement updates its target.
+
+    Non-symlink paths are returned unchanged. Existing symlinks (including chains and
+    dangling links) are resolved before staging so the temporary file is created in the
+    target's parent directory (avoiding ``EXDEV``) and ``os.replace`` preserves the
+    operator-managed symlink. Raises ``IsADirectoryError`` before any write if the
+    resolved target is an existing directory.
+    """
+    target = path.resolve(strict=False) if path.is_symlink() else path
+    if target.is_dir():
+        raise IsADirectoryError(f"destination path is a directory: {target}")
+    return target
+
+
+def stage_text_file(path: Path, content: str, *, mode: int) -> Path:
+    """Write and fsync UTF-8 text into a same-directory temporary file with ``mode``."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     tmp_path = Path(tmp_name)
@@ -278,21 +294,36 @@ def _stage_text_file(path: Path, content: str, *, mode: int) -> Path:
 
 
 def atomic_write_text(path: Path, content: str, *, mode: int) -> None:
-    tmp_path = _stage_text_file(path, content, mode=mode)
+    """Atomically write UTF-8 text to ``path`` with ``mode``, preserving existing symlinks."""
+    target = resolve_write_target(path)
+    tmp_path = stage_text_file(target, content, mode=mode)
     try:
-        os.replace(tmp_path, path)
+        os.replace(tmp_path, target)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
 
 
 def atomic_write_files(entries: Sequence[tuple[Path, str, int]]) -> None:
+    """Stage and fsync all files before publishing them with ``os.replace``.
+
+    Each individual file replacement is atomic on POSIX filesystems, and staging
+    every file up front ensures render or write/fsync failures (such as ``ENOSPC``)
+    leave all existing destinations untouched.
+
+    Multi-file publication is not transactionally atomic across files: POSIX has no
+    multi-path atomic rename, so an ``os.replace`` failure partway through publication
+    may leave earlier entries updated while all remaining staged temporary files are
+    cleaned up. Existing symlink destinations are resolved up front before the first
+    write so operator-managed symlinks are preserved.
+    """
+    targets = [(resolve_write_target(path), content, mode) for path, content, mode in entries]
     staged: list[tuple[Path, Path]] = []
     try:
-        for path, content, mode in entries:
-            staged.append((_stage_text_file(path, content, mode=mode), path))
-        for tmp_path, path in staged:
-            os.replace(tmp_path, path)
+        for target, content, mode in targets:
+            staged.append((stage_text_file(target, content, mode=mode), target))
+        for tmp_path, target in staged:
+            os.replace(tmp_path, target)
     except BaseException:
         for tmp_path, _ in staged:
             tmp_path.unlink(missing_ok=True)

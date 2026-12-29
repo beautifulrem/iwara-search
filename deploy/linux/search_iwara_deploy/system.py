@@ -5,6 +5,7 @@ from __future__ import annotations
 import grp
 import os
 import pwd
+import secrets
 import shlex
 import subprocess
 import time
@@ -21,8 +22,9 @@ from .config import (
     DeployConfig,
     Paths,
     atomic_write_files,
-    atomic_write_text,
     config_env_values,
+    resolve_write_target,
+    stage_text_file,
     validate_config,
     write_env_file,
 )
@@ -239,6 +241,114 @@ def disable_stock_default_site(config: DeployConfig, paths: Paths) -> tuple[Path
     return link, target
 
 
+def _prepare_rollback_file(target: Path) -> Path:
+    """Prepare a same-directory backup of ``target`` so rollback only needs ``os.replace``.
+
+    Prefers a hard link (zero extra disk blocks, preserves inode/mode) and falls back to
+    staging a synced copy before publication if hard linking is not supported.
+    """
+    for _ in range(16):
+        backup = target.parent / f".{target.name}.{secrets.token_hex(6)}.rollback.tmp"
+        try:
+            os.link(target, backup)
+            return backup
+        except FileExistsError:
+            continue
+        except OSError:
+            break
+    mode = (target.stat().st_mode & 0o777) or 0o644
+    return stage_text_file(target, target.read_text(encoding="utf-8"), mode=mode)
+
+
+def _replace_symlink(link: Path, target: Path) -> None:
+    """Create or atomically replace a symlink at ``link`` pointing to ``target``."""
+    link.parent.mkdir(parents=True, exist_ok=True)
+    for _ in range(16):
+        tmp_link = link.parent / f".{link.name}.{secrets.token_hex(6)}.tmp"
+        try:
+            tmp_link.symlink_to(target)
+            break
+        except FileExistsError:
+            continue
+    else:
+        raise FileExistsError(f"could not allocate temporary symlink in {link.parent}")
+    try:
+        os.replace(tmp_link, link)
+    except BaseException:
+        tmp_link.unlink(missing_ok=True)
+        raise
+
+
+def _restore_enabled_link(nginx_enabled: Path, previous_target: Path | None) -> None:
+    if previous_target is None:
+        if nginx_enabled.is_symlink():
+            nginx_enabled.unlink(missing_ok=True)
+        return
+    try:
+        _replace_symlink(nginx_enabled, previous_target)
+    except OSError:
+        if nginx_enabled.is_symlink():
+            nginx_enabled.unlink()
+        nginx_enabled.symlink_to(previous_target)
+
+
+def _rollback_nginx_changes(
+    *,
+    site_target: Path,
+    site_published: bool,
+    rollback_tmp: Path | None,
+    candidate_tmp: Path | None,
+    nginx_enabled: Path | None,
+    enabled_changed: bool,
+    previous_enabled_target: Path | None,
+    disabled_default: tuple[Path, Path] | None,
+) -> list[str]:
+    """Restore nginx site, enabled link, and stock default link independently."""
+    recovery_errors: list[str] = []
+    if site_published:
+        try:
+            if rollback_tmp is None:
+                site_target.unlink(missing_ok=True)
+            else:
+                os.replace(rollback_tmp, site_target)
+                rollback_tmp = None
+        except OSError as rb_exc:
+            recovery_errors.append(f"site restore failed: {rb_exc}")
+    if nginx_enabled is not None and enabled_changed:
+        try:
+            _restore_enabled_link(nginx_enabled, previous_enabled_target)
+        except OSError as rb_exc:
+            recovery_errors.append(f"enabled link restore failed: {rb_exc}")
+    if disabled_default is not None:
+        try:
+            if not disabled_default[0].is_symlink() and not disabled_default[0].exists():
+                disabled_default[0].symlink_to(disabled_default[1])
+        except OSError as rb_exc:
+            recovery_errors.append(f"default link restore failed: {rb_exc}")
+    if candidate_tmp is not None:
+        candidate_tmp.unlink(missing_ok=True)
+    if rollback_tmp is not None:
+        rollback_tmp.unlink(missing_ok=True)
+    return recovery_errors
+
+
+def _stage_nginx_candidate(site_target: Path, rendered: str) -> tuple[Path, Path | None]:
+    """Prepare the rollback backup (if any) and stage the candidate nginx site before publication."""
+    rollback_tmp: Path | None = None
+    candidate_tmp: Path | None = None
+    try:
+        if site_target.exists():
+            rollback_tmp = _prepare_rollback_file(site_target)
+        candidate_tmp = stage_text_file(site_target, rendered, mode=0o644)
+    except BaseException:
+        if candidate_tmp is not None:
+            candidate_tmp.unlink(missing_ok=True)
+        if rollback_tmp is not None:
+            rollback_tmp.unlink(missing_ok=True)
+        raise
+    return candidate_tmp, rollback_tmp
+
+
 def apply_nginx(config: DeployConfig, paths: Paths) -> None:
     if config.deploy_mode != "nginx":
         remove_nginx_site(paths)
@@ -247,26 +357,65 @@ def apply_nginx(config: DeployConfig, paths: Paths) -> None:
         raise DeployError(
             "nginx mode selected but nginx is not installed (install.sh installs it automatically)."
         )
+    if (
+        paths.nginx_enabled is not None
+        and paths.nginx_enabled.exists()
+        and not paths.nginx_enabled.is_symlink()
+    ):
+        raise DeployError(
+            f"{paths.nginx_enabled} exists and is not a symlink; move or remove it before enabling the site."
+        )
+    previous_enabled_target: Path | None = (
+        Path(os.readlink(paths.nginx_enabled))
+        if paths.nginx_enabled is not None and paths.nginx_enabled.is_symlink()
+        else None
+    )
     version = parse_nginx_version(shell.nginx_version_output())
     rendered = render_nginx_config(config, version)
-    previous = paths.nginx_site.read_text(encoding="utf-8") if paths.nginx_site.exists() else None
-    atomic_write_text(paths.nginx_site, rendered, mode=0o644)
-    disabled_default = disable_stock_default_site(config, paths)
-    if paths.nginx_enabled is not None:
-        paths.nginx_enabled.parent.mkdir(parents=True, exist_ok=True)
-        if paths.nginx_enabled.is_symlink() or paths.nginx_enabled.exists():
-            paths.nginx_enabled.unlink()
-        paths.nginx_enabled.symlink_to(paths.nginx_site)
+    site_target = resolve_write_target(paths.nginx_site)
+    candidate_tmp: Path | None
+    candidate_tmp, rollback_tmp = _stage_nginx_candidate(site_target, rendered)
+
+    site_published = False
+    enabled_changed = False
+    disabled_default: tuple[Path, Path] | None = None
     try:
+        os.replace(candidate_tmp, site_target)
+        candidate_tmp = None
+        site_published = True
+        disabled_default = disable_stock_default_site(config, paths)
+        if paths.nginx_enabled is not None and previous_enabled_target != paths.nginx_site:
+            _replace_symlink(paths.nginx_enabled, paths.nginx_site)
+            enabled_changed = True
         shell.run(["nginx", "-t"])
-    except subprocess.CalledProcessError as exc:
-        if previous is None:
-            paths.nginx_site.unlink(missing_ok=True)
-        else:
-            atomic_write_text(paths.nginx_site, previous, mode=0o644)
-        if disabled_default is not None:
-            disabled_default[0].symlink_to(disabled_default[1])
-        raise DeployError("nginx -t rejected the new site config; the previous config was restored.") from exc
+    except BaseException as exc:
+        recovery_errors = _rollback_nginx_changes(
+            site_target=site_target,
+            site_published=site_published,
+            rollback_tmp=rollback_tmp,
+            candidate_tmp=candidate_tmp,
+            nginx_enabled=paths.nginx_enabled,
+            enabled_changed=enabled_changed,
+            previous_enabled_target=previous_enabled_target,
+            disabled_default=disabled_default,
+        )
+        if isinstance(exc, subprocess.CalledProcessError):
+            if recovery_errors:
+                details = "; ".join(recovery_errors)
+                raise DeployError(
+                    f"nginx -t rejected the new site config, and rollback encountered errors: {details}"
+                ) from exc
+            raise DeployError(
+                "nginx -t rejected the new site config; the previous config was restored."
+            ) from exc
+        if recovery_errors:
+            details = "; ".join(recovery_errors)
+            raise DeployError(
+                f"nginx setup failed ({exc}), and rollback encountered errors: {details}"
+            ) from exc
+        raise
+    if rollback_tmp is not None:
+        rollback_tmp.unlink(missing_ok=True)
     shell.run(["systemctl", "reload", "nginx"])
 
 

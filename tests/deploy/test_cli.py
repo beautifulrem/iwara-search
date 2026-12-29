@@ -152,3 +152,27 @@ def test_render_to_directory_preserves_existing_bundle_on_enospc(
     cli.render_to_directory(updated_config, paths, out)
     assert "SEARCH_IWARA_PORT=9222" in (out / "search-iwara.env").read_text(encoding="utf-8")
     assert {p.name for p in out.iterdir()} == set(original_files)
+
+
+def test_render_to_directory_preserves_existing_symlink_destinations(tmp_path: Path, paths: Paths):
+    out = tmp_path / "out"
+    out.mkdir()
+    managed = tmp_path / "managed"
+    managed.mkdir()
+    env_target = managed / "env.conf"
+    nginx_target = managed / "site.conf"
+    env_target.write_text("# old env\n", encoding="utf-8")
+    nginx_target.write_text("# old nginx\n", encoding="utf-8")
+    (out / "search-iwara.env").symlink_to(env_target)
+    (out / "search-iwara.nginx.conf").symlink_to(nginx_target)
+
+    config = make_config(web_port=9333, metrics_token="symlink-export-token-0123456789")
+    cli.render_to_directory(config, paths, out)
+
+    assert (out / "search-iwara.env").is_symlink()
+    assert (out / "search-iwara.nginx.conf").is_symlink()
+    assert "SEARCH_IWARA_PORT=9333" in env_target.read_text(encoding="utf-8")
+    assert "9333" in nginx_target.read_text(encoding="utf-8")
+    assert env_target.stat().st_mode & 0o777 == 0o600
+    assert nginx_target.stat().st_mode & 0o777 == 0o644
+    assert sorted(p.name for p in managed.iterdir()) == ["env.conf", "site.conf"]

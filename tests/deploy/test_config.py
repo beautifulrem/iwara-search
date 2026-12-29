@@ -3,6 +3,7 @@ from __future__ import annotations
 import errno
 import io
 import os
+from pathlib import Path
 
 import pytest
 from search_iwara_deploy import config as cfg
@@ -219,3 +220,61 @@ def test_atomic_write_text_cleans_up_temp_file_on_replace_failure(
     assert paths.env_file.read_text(encoding="utf-8") == "existing-secret\n"
     assert paths.env_file.stat().st_mode & 0o777 == 0o600
     assert list(paths.env_file.parent.iterdir()) == [paths.env_file]
+
+
+def test_write_env_file_preserves_existing_symlink_destination(paths: Paths, tmp_path: Path):
+    real_dir = tmp_path / "operator-managed"
+    real_dir.mkdir()
+    real_target = real_dir / "shared.env"
+    real_target.write_text("# old\n", encoding="utf-8")
+    paths.env_file.symlink_to(real_target)
+
+    config = make_config(metrics_token="symlink-secret-token-0123456789")
+    cfg.write_env_file(paths.env_file, config)
+
+    assert paths.env_file.is_symlink()
+    assert paths.env_file.resolve() == real_target.resolve()
+    assert "symlink-secret-token-0123456789" in real_target.read_text(encoding="utf-8")
+    assert real_target.stat().st_mode & 0o777 == 0o600
+    assert sorted(p.name for p in paths.env_file.parent.iterdir()) == ["operator-managed", "search-iwara.env"]
+    assert list(real_dir.iterdir()) == [real_target]
+
+
+def test_atomic_write_files_cleans_up_remaining_temp_files_on_publication_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    first = tmp_path / "a.conf"
+    second = tmp_path / "b.conf"
+    third = tmp_path / "c.conf"
+    for p, text in ((first, "old-a\n"), (second, "old-b\n"), (third, "old-c\n")):
+        p.write_text(text, encoding="utf-8")
+        p.chmod(0o644)
+
+    real_replace = os.replace
+    calls = 0
+
+    def fail_second_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError(errno.EIO, "simulated publication failure")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_second_replace)
+    with pytest.raises(OSError) as exc_info:
+        cfg.atomic_write_files(
+            [
+                (first, "new-a\n", 0o600),
+                (second, "new-b\n", 0o644),
+                (third, "new-c\n", 0o644),
+            ]
+        )
+    assert exc_info.value.errno == errno.EIO
+
+    # First file was atomically published; remaining files retain their original contents and
+    # zero staged temporary files are left behind.
+    assert first.read_text(encoding="utf-8") == "new-a\n"
+    assert first.stat().st_mode & 0o777 == 0o600
+    assert second.read_text(encoding="utf-8") == "old-b\n"
+    assert third.read_text(encoding="utf-8") == "old-c\n"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["a.conf", "b.conf", "c.conf"]

@@ -233,3 +233,259 @@ def test_apply_nginx_rolls_back_atomically_when_nginx_test_fails(
     assert paths.nginx_site.stat().st_mode & 0o777 == 0o644
     assert default_link.is_symlink()
     assert sorted(p.name for p in paths.nginx_site.parent.iterdir()) == ["default", "search-iwara.conf"]
+
+
+def test_write_units_preserves_existing_symlink_destination(paths: Paths, tmp_path: Path):
+    real_dir = tmp_path / "managed-units"
+    real_dir.mkdir()
+    real_web_unit = real_dir / "search-iwara-web.service"
+    real_web_unit.write_text("# old unit\n", encoding="utf-8")
+    paths.systemd_dir.mkdir(parents=True, exist_ok=True)
+    web_link = paths.systemd_dir / "search-iwara-web.service"
+    web_link.symlink_to(real_web_unit)
+
+    system.write_units(make_config(sync_hours=8), paths)
+
+    assert web_link.is_symlink()
+    assert web_link.resolve() == real_web_unit.resolve()
+    assert "ExecStart=" in real_web_unit.read_text(encoding="utf-8")
+    assert real_web_unit.stat().st_mode & 0o777 == 0o644
+    assert list(real_dir.iterdir()) == [real_web_unit]
+
+
+def test_apply_nginx_rollback_succeeds_without_writes_when_disk_is_full(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    paths, default_link = _debian_layout(tmp_path)
+    original_site = "# previous working site\nserver { listen 80; }\n"
+    paths.nginx_site.write_text(original_site, encoding="utf-8")
+    paths.nginx_site.chmod(0o644)
+    assert paths.nginx_enabled is not None
+    paths.nginx_enabled.symlink_to(paths.nginx_site)
+
+    real_fsync = os.fsync
+    fsync_calls = 0
+
+    def fail_after_candidate_fsync(fd: int) -> None:
+        nonlocal fsync_calls
+        fsync_calls += 1
+        if fsync_calls >= 2:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        real_fsync(fd)
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if cmd == ["nginx", "-t"]:
+            # Simulate disk becoming completely full before rollback runs.
+            monkeypatch.setattr(
+                os,
+                "fdopen",
+                lambda *args, **kw: (_ for _ in ()).throw(OSError(errno.ENOSPC, "No space left on device")),
+            )
+            raise subprocess.CalledProcessError(1, cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(os, "fsync", fail_after_candidate_fsync)
+    monkeypatch.setattr(shell, "which", lambda name: "/usr/sbin/nginx" if name == "nginx" else None)
+    monkeypatch.setattr(shell, "nginx_version_output", lambda: "nginx version: nginx/1.26.0")
+    monkeypatch.setattr(shell, "run", fake_run)
+
+    with pytest.raises(system.DeployError, match="previous config was restored") as exc_info:
+        system.apply_nginx(make_config(server_name="_", tls_mode="http"), paths)
+    assert isinstance(exc_info.value.__cause__, subprocess.CalledProcessError)
+
+    assert fsync_calls == 1
+    assert paths.nginx_site.read_text(encoding="utf-8") == original_site
+    assert paths.nginx_site.stat().st_mode & 0o777 == 0o644
+    assert paths.nginx_enabled.is_symlink()
+    assert Path(os.readlink(paths.nginx_enabled)) == paths.nginx_site
+    assert default_link.is_symlink()
+    assert sorted(p.name for p in paths.nginx_site.parent.iterdir()) == ["default", "search-iwara.conf"]
+
+
+def test_apply_nginx_rollback_restores_default_link_even_if_site_rollback_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    paths, default_link = _debian_layout(tmp_path)
+    original_site = "# previous working site\nserver { listen 80; }\n"
+    paths.nginx_site.write_text(original_site, encoding="utf-8")
+    paths.nginx_site.chmod(0o644)
+
+    real_replace = os.replace
+    fail_next_site_replace = False
+
+    def flaky_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        if fail_next_site_replace and Path(dst) == paths.nginx_site:
+            raise OSError(errno.EIO, "simulated rollback replace error")
+        real_replace(src, dst)
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        nonlocal fail_next_site_replace
+        if cmd == ["nginx", "-t"]:
+            fail_next_site_replace = True
+            raise subprocess.CalledProcessError(1, cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(os, "replace", flaky_replace)
+    monkeypatch.setattr(shell, "which", lambda name: "/usr/sbin/nginx" if name == "nginx" else None)
+    monkeypatch.setattr(shell, "nginx_version_output", lambda: "nginx version: nginx/1.26.0")
+    monkeypatch.setattr(shell, "run", fake_run)
+
+    with pytest.raises(system.DeployError, match="rollback encountered errors") as exc_info:
+        system.apply_nginx(make_config(server_name="_", tls_mode="http"), paths)
+    assert isinstance(exc_info.value.__cause__, subprocess.CalledProcessError)
+
+    # Stock default link was still restored and leftover rollback temp file was cleaned up.
+    assert default_link.is_symlink()
+    assert sorted(p.name for p in paths.nginx_site.parent.iterdir()) == ["default", "search-iwara.conf"]
+
+
+def test_apply_nginx_first_install_rejection_leaves_no_dangling_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    paths, default_link = _debian_layout(tmp_path)
+    assert paths.nginx_enabled is not None
+    assert not paths.nginx_site.exists()
+    assert not paths.nginx_enabled.exists()
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if cmd == ["nginx", "-t"]:
+            raise subprocess.CalledProcessError(1, cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(shell, "which", lambda name: "/usr/sbin/nginx" if name == "nginx" else None)
+    monkeypatch.setattr(shell, "nginx_version_output", lambda: "nginx version: nginx/1.26.0")
+    monkeypatch.setattr(shell, "run", fake_run)
+
+    with pytest.raises(system.DeployError, match="previous config was restored"):
+        system.apply_nginx(make_config(server_name="_", tls_mode="http"), paths)
+
+    assert not paths.nginx_site.exists()
+    assert not paths.nginx_enabled.exists()
+    assert not paths.nginx_enabled.is_symlink()
+    assert default_link.is_symlink()
+    assert sorted(p.name for p in paths.nginx_site.parent.iterdir()) == ["default"]
+    assert sorted(p.name for p in paths.nginx_enabled.parent.iterdir()) == ["default"]
+
+
+def test_apply_nginx_restores_existing_enabled_link_on_validation_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    paths, default_link = _debian_layout(tmp_path)
+    original_site = "# previous working site\nserver { listen 80; }\n"
+    paths.nginx_site.write_text(original_site, encoding="utf-8")
+    custom_target = paths.nginx_site.parent / "custom-site.conf"
+    custom_target.write_text("# custom\n", encoding="utf-8")
+    assert paths.nginx_enabled is not None
+    paths.nginx_enabled.symlink_to(custom_target)
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if cmd == ["nginx", "-t"]:
+            raise subprocess.CalledProcessError(1, cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(shell, "which", lambda name: "/usr/sbin/nginx" if name == "nginx" else None)
+    monkeypatch.setattr(shell, "nginx_version_output", lambda: "nginx version: nginx/1.26.0")
+    monkeypatch.setattr(shell, "run", fake_run)
+
+    with pytest.raises(system.DeployError, match="previous config was restored"):
+        system.apply_nginx(make_config(server_name="_", tls_mode="http"), paths)
+
+    assert paths.nginx_site.read_text(encoding="utf-8") == original_site
+    assert paths.nginx_enabled.is_symlink()
+    assert Path(os.readlink(paths.nginx_enabled)) == custom_target
+    assert default_link.is_symlink()
+
+
+def test_apply_nginx_rolls_back_site_and_default_on_enabled_link_setup_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    paths, default_link = _debian_layout(tmp_path)
+    original_site = "# previous working site\nserver { listen 80; }\n"
+    paths.nginx_site.write_text(original_site, encoding="utf-8")
+    assert paths.nginx_enabled is not None
+
+    real_symlink_to = Path.symlink_to
+
+    def fail_enabled_symlink(self: Path, target: Path, target_is_directory: bool = False) -> None:
+        if self.parent == paths.nginx_enabled.parent and self.name != "default":  # type: ignore[union-attr]
+            raise OSError(errno.ENOSPC, "No space left on device")
+        real_symlink_to(self, target, target_is_directory=target_is_directory)
+
+    monkeypatch.setattr(Path, "symlink_to", fail_enabled_symlink)
+    monkeypatch.setattr(shell, "which", lambda name: "/usr/sbin/nginx" if name == "nginx" else None)
+    monkeypatch.setattr(shell, "nginx_version_output", lambda: "nginx version: nginx/1.26.0")
+
+    with pytest.raises(OSError) as exc_info:
+        system.apply_nginx(make_config(server_name="_", tls_mode="http"), paths)
+    assert exc_info.value.errno == errno.ENOSPC
+
+    assert paths.nginx_site.read_text(encoding="utf-8") == original_site
+    assert not paths.nginx_enabled.exists()
+    assert not paths.nginx_enabled.is_symlink()
+    assert default_link.is_symlink()
+    assert sorted(p.name for p in paths.nginx_site.parent.iterdir()) == ["default", "search-iwara.conf"]
+
+
+def test_apply_nginx_refuses_to_delete_unrelated_regular_enabled_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    paths, default_link = _debian_layout(tmp_path)
+    original_site = "# existing site\n"
+    paths.nginx_site.write_text(original_site, encoding="utf-8")
+    assert paths.nginx_enabled is not None
+    unrelated = "# operator-owned regular file\nserver { listen 8080; }\n"
+    paths.nginx_enabled.write_text(unrelated, encoding="utf-8")
+
+    monkeypatch.setattr(shell, "which", lambda name: "/usr/sbin/nginx" if name == "nginx" else None)
+    monkeypatch.setattr(shell, "nginx_version_output", lambda: "nginx version: nginx/1.26.0")
+
+    with pytest.raises(system.DeployError, match="not a symlink"):
+        system.apply_nginx(make_config(server_name="_", tls_mode="http"), paths)
+
+    assert paths.nginx_enabled.is_file()
+    assert not paths.nginx_enabled.is_symlink()
+    assert paths.nginx_enabled.read_text(encoding="utf-8") == unrelated
+    assert paths.nginx_site.read_text(encoding="utf-8") == original_site
+    assert default_link.is_symlink()
+
+
+def test_apply_nginx_preserves_symlinked_nginx_site_on_apply_and_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    paths, default_link = _debian_layout(tmp_path)
+    managed_dir = tmp_path / "managed-nginx"
+    managed_dir.mkdir()
+    real_site = managed_dir / "site.conf"
+    original_site = "# operator symlinked site\nserver { listen 80; }\n"
+    real_site.write_text(original_site, encoding="utf-8")
+    real_site.chmod(0o644)
+    paths.nginx_site.symlink_to(real_site)
+
+    should_fail = True
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if cmd == ["nginx", "-t"] and should_fail:
+            raise subprocess.CalledProcessError(1, cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(shell, "which", lambda name: "/usr/sbin/nginx" if name == "nginx" else None)
+    monkeypatch.setattr(shell, "nginx_version_output", lambda: "nginx version: nginx/1.26.0")
+    monkeypatch.setattr(shell, "run", fake_run)
+
+    # Rejection restores target and keeps symlink intact.
+    with pytest.raises(system.DeployError, match="previous config was restored"):
+        system.apply_nginx(make_config(server_name="_", tls_mode="http", web_port=9444), paths)
+    assert paths.nginx_site.is_symlink()
+    assert paths.nginx_site.resolve() == real_site.resolve()
+    assert real_site.read_text(encoding="utf-8") == original_site
+    assert default_link.is_symlink()
+    assert list(managed_dir.iterdir()) == [real_site]
+
+    # Successful apply updates target and keeps symlink intact.
+    should_fail = False
+    system.apply_nginx(make_config(server_name="_", tls_mode="http", web_port=9444), paths)
+    assert paths.nginx_site.is_symlink()
+    assert paths.nginx_site.resolve() == real_site.resolve()
+    assert "9444" in real_site.read_text(encoding="utf-8")
+    assert real_site.stat().st_mode & 0o777 == 0o644
+    assert list(managed_dir.iterdir()) == [real_site]
