@@ -127,18 +127,6 @@ def index_movies_batch(conn: sqlite3.Connection, movie_ids: Sequence[int]) -> No
         )
 
 
-def rebuild_short_index(conn: sqlite3.Connection) -> None:
-    """Stream-populate ``movie_search_short`` from active movies in bounded memory chunks."""
-
-    conn.execute("DELETE FROM movie_search_short")
-    cursor = conn.execute(f"{SEARCH_DOCUMENT_SELECT} WHERE m.status = 'active'")
-    while batch := cursor.fetchmany(STREAM_BATCH_SIZE):
-        conn.executemany(
-            "INSERT INTO movie_search_short(rowid, terms) VALUES (?, ?)",
-            ((int(row[0]), short_token_document(str(row[1]), str(row[2]))) for row in batch),
-        )
-
-
 def rebuild_all_indexes(conn: sqlite3.Connection, *, tokenizer: str | None = None) -> str:
     """Drop, recreate and stream-populate both FTS5 indexes over active movies, then optimize."""
 
