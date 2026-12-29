@@ -27,6 +27,11 @@ from .sql import (
 
 logger = logging.getLogger(__name__)
 
+
+class SchemaVersionError(RuntimeError):
+    """Raised when a database schema version is newer than this build supports."""
+
+
 Migration = Callable[[sqlite3.Connection], None]
 
 ACTIVE_MOVIES_TRIGGERS: tuple[str, ...] = (
@@ -352,8 +357,10 @@ def migrate(conn: sqlite3.Connection) -> int:
 
     version = current_version(conn)
     if version > SCHEMA_VERSION:
-        raise RuntimeError(
-            f"database schema v{version} is newer than this build (v{SCHEMA_VERSION}); upgrade search-iwara"
+        raise SchemaVersionError(
+            f"database schema v{version} is newer than this build (v{SCHEMA_VERSION}); "
+            f"upgrade search-iwara to a build supporting schema v{version}, "
+            f"or restore a backup taken on schema v{SCHEMA_VERSION} if intentionally rolling back"
         )
     applied = 0
     for number, migration in enumerate(MIGRATIONS[version:], start=version + 1):
