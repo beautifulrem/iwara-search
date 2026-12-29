@@ -11,6 +11,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, fields
@@ -265,11 +266,18 @@ def resolve_write_target(path: Path) -> Path:
     dangling links) are resolved before staging so the temporary file is created in the
     target's parent directory (avoiding ``EXDEV``) and ``os.replace`` preserves the
     operator-managed symlink. Raises ``IsADirectoryError`` before any write if the
-    resolved target is an existing directory.
+    resolved target is an existing directory. Refuse other non-regular files,
+    including the device behind a masked systemd unit.
     """
     target = path.resolve(strict=False) if path.is_symlink() else path
-    if target.is_dir():
+    try:
+        mode = target.lstat().st_mode
+    except FileNotFoundError:
+        return target
+    if stat.S_ISDIR(mode):
         raise IsADirectoryError(f"destination path is a directory: {target}")
+    if not stat.S_ISREG(mode):
+        raise OSError(f"refusing to replace non-regular destination: {target}")
     return target
 
 

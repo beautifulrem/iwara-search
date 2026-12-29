@@ -278,3 +278,22 @@ def test_atomic_write_files_cleans_up_remaining_temp_files_on_publication_failur
     assert second.read_text(encoding="utf-8") == "old-b\n"
     assert third.read_text(encoding="utf-8") == "old-c\n"
     assert sorted(p.name for p in tmp_path.iterdir()) == ["a.conf", "b.conf", "c.conf"]
+
+
+@pytest.mark.parametrize("via_link", [False, True])
+def test_atomic_write_rejects_special_files_before_publishing(tmp_path: Path, via_link: bool):
+    # Model a masked unit using a disposable non-regular target.
+    special = tmp_path / "special"
+    os.mkfifo(special)
+    destination = special
+    if via_link:
+        destination = tmp_path / "masked.service"
+        destination.symlink_to(special)
+    existing = tmp_path / "unchanged.service"
+    existing.write_text("original", encoding="utf-8")
+    with pytest.raises(OSError, match="non-regular"):
+        cfg.atomic_write_files([(existing, "new", 0o644), (destination, "unit", 0o644)])
+    assert existing.read_text(encoding="utf-8") == "original"
+    assert special.is_fifo()
+    assert destination.is_symlink() == via_link
+    assert not list(tmp_path.glob(".*.tmp"))

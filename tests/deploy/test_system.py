@@ -502,3 +502,17 @@ def test_apply_nginx_preserves_symlinked_nginx_site_on_apply_and_rollback(
     assert "9444" in real_site.read_text(encoding="utf-8")
     assert real_site.stat().st_mode & 0o777 == 0o644
     assert list(managed_dir.iterdir()) == [real_site]
+
+
+def test_rollback_copy_preserves_zero_permissions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    def refuse_link(*args: object, **kwargs: object) -> None:
+        raise OSError(errno.EOPNOTSUPP, "hard links unavailable")
+
+    site = tmp_path / "old-site"
+    site.write_text("original", encoding="utf-8")
+    site.chmod(0)
+    monkeypatch.setattr(os, "link", refuse_link)
+    # Simulate the installer being able to read the restricted file even on non-root runners.
+    monkeypatch.setattr(Path, "read_text", lambda self, **kwargs: "original")
+    backup = system._prepare_rollback_file(site)
+    assert backup.stat().st_mode & 0o777 == 0

@@ -256,7 +256,7 @@ def _prepare_rollback_file(target: Path) -> Path:
             continue
         except OSError:
             break
-    mode = (target.stat().st_mode & 0o777) or 0o644
+    mode = target.stat().st_mode & 0o777
     return stage_text_file(target, target.read_text(encoding="utf-8"), mode=mode)
 
 
