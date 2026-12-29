@@ -384,6 +384,10 @@ function initCombobox(container) {
     if (expanded) {
       positionPopup();
     } else {
+      window.clearTimeout(timer);
+      controller?.abort();
+      controller = null;
+      container.removeAttribute("aria-busy");
       popup.classList.remove("is-dropup", "is-compact");
       active = -1;
       input.removeAttribute("aria-activedescendant");
@@ -538,7 +542,11 @@ function initCombobox(container) {
   };
 
   const schedule = () => {
-    window.clearTimeout(timer);
+    // Old matches must not be selectable while the new query is debouncing.
+    setExpanded(false);
+    status = "idle";
+    options = [];
+    listbox.replaceChildren();
     const query = input.value.trim();
     if (parentForm instanceof HTMLFormElement) syncFilterGroupBadges(parentForm);
     timer = window.setTimeout(() => load(query), 150);
@@ -589,6 +597,7 @@ function initCombobox(container) {
           setExpanded(false);
         } else if (input.value) {
           event.preventDefault();
+          setExpanded(false);
           input.value = "";
           if (parentForm instanceof HTMLFormElement) syncFilterGroupBadges(parentForm);
         }
@@ -643,45 +652,30 @@ function initCombobox(container) {
 
   if (parentForm instanceof HTMLFormElement) {
     const handles = formComboboxes.get(parentForm) ?? [];
+    /** @param {ComboSnapshot} snap */
+    const restore = (snap) => {
+      setExpanded(false);
+      status = "idle";
+      options = [];
+      listbox.replaceChildren();
+      selected.clear();
+      chips.replaceChildren();
+      for (const [id, name] of snap.selected) {
+        selected.set(id, name);
+        chips.append(createChip(id, name, chipTone));
+      }
+      input.value = snap.pending;
+      setError("");
+      setMessage("");
+      syncHidden();
+    };
     handles.push({
       snapshot: () => ({
         selected: [...selected.entries()],
         pending: input.value,
       }),
-      clear: () => {
-        window.clearTimeout(timer);
-        controller?.abort();
-        controller = null;
-        container.removeAttribute("aria-busy");
-        status = "idle";
-        options = [];
-        selected.clear();
-        chips.replaceChildren();
-        input.value = "";
-        setError("");
-        setMessage("");
-        setExpanded(false);
-        syncHidden();
-      },
-      restore: (snap) => {
-        window.clearTimeout(timer);
-        controller?.abort();
-        controller = null;
-        container.removeAttribute("aria-busy");
-        status = "idle";
-        options = [];
-        selected.clear();
-        chips.replaceChildren();
-        for (const [id, name] of snap.selected) {
-          selected.set(id, name);
-          chips.append(createChip(id, name, chipTone));
-        }
-        input.value = snap.pending;
-        setError("");
-        setMessage("");
-        setExpanded(false);
-        syncHidden();
-      },
+      clear: () => restore({ selected: [], pending: "" }),
+      restore,
     });
     formComboboxes.set(parentForm, handles);
 
@@ -722,7 +716,7 @@ const countQueryTokens = (value) =>
     .normalize("NFKC")
     .replace(/[\u200b\ufeff]/g, "")
     .trim()
-    .split(/[\s,，、]+/)
+    .split(/[\s\u001c-\u001f\u0085,，、]+/)
     .filter(Boolean).length;
 
 /** @param {HTMLFormElement} form */

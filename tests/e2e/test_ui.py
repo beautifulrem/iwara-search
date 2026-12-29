@@ -905,7 +905,11 @@ def test_narrow_taxonomy_rows_and_chip_wrapping_multilingual(
                 if (!chip.classList.contains('is-static') && (nr.width < 43.5 || nr.height < 43.5)) {
                     smallNames.push({ text, w: nr.width, h: nr.height });
                 }
-                for (const op of chip.querySelectorAll('.tax-chip__op')) {
+                const ops = chip.querySelectorAll('.tax-chip__op');
+                if (!chip.classList.contains('is-static') && ops.length !== 2) {
+                    throw new Error('Expected both taxonomy operations for ' + text);
+                }
+                for (const op of ops) {
                     const r = op.getBoundingClientRect();
                     if (r.width < 43.5 || r.height < 43.5) {
                         smallOps.push({ text, op: op.dataset.taxOp, w: r.width, h: r.height });
@@ -950,8 +954,11 @@ def test_desktop_taxonomy_label_column_does_not_overlap_chips(
                 const dt = row.querySelector('dt')?.getBoundingClientRect();
                 const dd = row.querySelector('dd')?.getBoundingClientRect();
                 if (!dt || !dd) continue;
-                if (dt.right > dd.left + 0.5) {
-                    bad.push({ label: row.querySelector('dt')?.textContent?.trim(), dtRight: dt.right, ddLeft: dd.left });
+                const range = document.createRange();
+                range.selectNodeContents(row.querySelector('dt'));
+                const right = Math.max(dt.right, range.getBoundingClientRect().right);
+                if (right > dd.left + 0.5) {
+                    bad.push({ label: row.querySelector('dt')?.textContent?.trim(), right, ddLeft: dd.left });
                 }
             }
             return bad;
@@ -965,3 +972,35 @@ def test_desktop_taxonomy_label_column_does_not_overlap_chips(
     )
     assert clipped == [], clipped
     page.context.close()
+
+
+def test_sheet_matches_server_whitespace_and_preserves_any(page: Page, app_url: str) -> None:
+    goto(page, app_url + "/?lang=en")
+    page.locator("#site-search").fill("sunrise\u0085yelan")
+    page.locator('[data-dialog-open="filters"]').first.click()
+    expect(page.locator("[data-keyword-mode]")).to_be_visible()
+    page.locator('input[name="title_mode"][value="any"]').check()
+    page.locator('dialog#filters button[type="submit"]').click()
+    page.wait_for_url("**title_mode=any**")
+    wait_ready(page)
+    expect(page.locator("main article").first).to_be_visible()
+
+
+def test_combobox_retyping_immediately_invalidates_suggestions(page: Page, app_url: str) -> None:
+    goto(page, app_url + "/?lang=en")
+    page.locator('[data-dialog-open="filters"]').first.click()
+    combo = page.locator("#f-author_any")
+    combo.fill("Eleven")
+    expect(page.locator('dialog#filters [role="option"]').first).to_be_visible()
+    combo.press("ArrowDown")
+    expect(combo).to_have_attribute("aria-activedescendant", re.compile(".+"))
+    # Dispatch synchronously so this always runs within the debounce window.
+    combo.evaluate("""el => {
+        el.value = 'NoSuchAuthor';
+        el.dispatchEvent(new Event('input', {bubbles: true}));
+        el.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true}));
+    }""")
+    expect(page.locator("dialog#filters .chip")).to_have_count(0)
+    expect(combo).to_have_value("NoSuchAuthor")
+    expect(page.locator("dialog#filters .combo__message:visible")).to_have_text("No matches")
+    assert combo.get_attribute("aria-activedescendant") is None

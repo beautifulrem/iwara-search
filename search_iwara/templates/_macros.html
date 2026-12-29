@@ -147,7 +147,6 @@
     {% for row in section["items"] %}
     {% set inc_base = tr("workbench.include_tag", name=row.name) if is_req else tr("workbench.include_entity", name=row.name) %}
     {% set inc_label = tr("workbench.remove_filter", name=row.name) if row.include_active else inc_base %}
-    {% set exc_label = tr("workbench.remove_filter", name=row.name) if row.exclude_active else tr("workbench.exclude_entity", name=row.name) %}
     <li class="wb-row{% if is_req %} wb-row--require{% endif %}{% if row.include_active %} is-included{% elif row.exclude_active %} is-excluded{% endif %}">
       <a class="wb-row__link" href="{{ row.include_href }}" title="{{ inc_label }}"{{ row.name|lang_attr }}{% if row.include_active %} aria-current="true"{% endif %}>
         <span class="wb-row__name">{{ row.name }}</span>
