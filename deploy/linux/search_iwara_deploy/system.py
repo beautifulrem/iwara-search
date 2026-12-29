@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import grp
 import os
 import pwd
 import shlex
+import stat
 import subprocess
 import time
 import urllib.error
 import urllib.request
+from collections import deque
 from pathlib import Path
 from typing import Any, Final
 
@@ -130,17 +134,252 @@ def ensure_service_account(config: DeployConfig) -> None:
         print(f"Created system user {user}")
 
 
+_DIR_OPEN_FLAGS: Final = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+_FILE_OPEN_FLAGS: Final = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+_MAX_SYMLINK_DEPTH: Final = 8
+
+
+def _read_trusted_ancestor_symlink(
+    parent_fd: int,
+    name: str,
+    *,
+    display_path: Path,
+) -> Path:
+    """Inspect an ancestor symlink via ``O_PATH | O_NOFOLLOW`` and return its target if trusted."""
+    o_path = getattr(os, "O_PATH", 0)
+    if not o_path:
+        raise DeployError(
+            f"cannot safely traverse symlinked ancestor {display_path}; "
+            "configure a canonical real directory path"
+        )
+    try:
+        link_fd = os.open(name, o_path | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent_fd)
+    except OSError as exc:
+        raise DeployError(f"cannot traverse path: {display_path}") from exc
+    try:
+        link_st = os.fstat(link_fd)
+        if not stat.S_ISLNK(link_st.st_mode):
+            raise DeployError(f"refusing to use non-directory path: {display_path}")
+        parent_st = os.fstat(parent_fd)
+        if parent_st.st_uid != 0 or (parent_st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)) != 0:
+            raise DeployError(
+                f"refusing to traverse symlinked ancestor in untrusted parent directory: {display_path}; "
+                "configure a canonical real directory path"
+            )
+        if link_st.st_uid != 0:
+            raise DeployError(
+                f"refusing to traverse non-root-owned symlinked ancestor: {display_path}; "
+                "configure a canonical real directory path"
+            )
+        target = os.readlink("", dir_fd=link_fd)
+    finally:
+        os.close(link_fd)
+    target_path = Path(target)
+    if not target or ".." in target_path.parts:
+        raise DeployError(
+            f"refusing to traverse unsafe symlink target for ancestor {display_path}; "
+            "configure a canonical real directory path"
+        )
+    return target_path
+
+
+def _open_dir_component(
+    parent_fd: int,
+    name: str,
+    *,
+    mode: int,
+    allow_create: bool,
+    display_path: Path,
+) -> int:
+    try:
+        return os.open(name, _DIR_OPEN_FLAGS | os.O_NOFOLLOW, dir_fd=parent_fd)
+    except FileNotFoundError as exc:
+        if not allow_create:
+            raise DeployError(
+                f"cannot traverse missing symlink target component: {display_path}; "
+                "configure a canonical real directory path"
+            ) from exc
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(name, mode, dir_fd=parent_fd)
+        try:
+            return os.open(name, _DIR_OPEN_FLAGS | os.O_NOFOLLOW, dir_fd=parent_fd)
+        except OSError as retry_exc:
+            if retry_exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise DeployError(
+                    f"refusing to use symlink or non-directory path: {display_path}"
+                ) from retry_exc
+            raise
+
+
+def _expand_symlink_target(
+    current_fd: int,
+    target_path: Path,
+    *,
+    parent_display: Path,
+) -> tuple[int, list[tuple[str, bool, bool, Path]]]:
+    if target_path.is_absolute():
+        root_fd = os.open("/", _DIR_OPEN_FLAGS)
+        os.close(current_fd)
+        current_fd = root_fd
+        target_parts = [p for p in target_path.parts[1:] if p and p != "."]
+        base_path = Path("/")
+    else:
+        target_parts = [p for p in target_path.parts if p and p != "."]
+        base_path = parent_display
+    expanded: list[tuple[str, bool, bool, Path]] = []
+    running_path = base_path
+    for target_part in target_parts:
+        running_path = running_path / target_part
+        expanded.append((target_part, False, False, running_path))
+    return current_fd, expanded
+
+
+def _open_owned_dir(path: Path) -> int:
+    if not path.is_absolute() or len(path.parts) <= 1 or ".." in path.parts:
+        raise DeployError(f"refusing to prepare invalid directory path: {path}")
+    components = [part for part in path.parts[1:] if part and part != "."]
+    if not components:
+        raise DeployError(f"refusing to prepare invalid directory path: {path}")
+
+    current_fd = os.open("/", _DIR_OPEN_FLAGS)
+    remaining_symlinks = _MAX_SYMLINK_DEPTH
+    queue: deque[tuple[str, bool, bool, Path]] = deque()
+    running_path = Path("/")
+    for index, part in enumerate(components):
+        running_path = running_path / part
+        queue.append((part, index == len(components) - 1, True, running_path))
+
+    try:
+        while queue:
+            part, is_final, allow_create, display_path = queue.popleft()
+            try:
+                next_fd = _open_dir_component(
+                    current_fd,
+                    part,
+                    mode=0o750 if is_final else 0o755,
+                    allow_create=allow_create,
+                    display_path=display_path,
+                )
+            except OSError as exc:
+                if exc.errno not in (errno.ELOOP, errno.ENOTDIR):
+                    raise
+                if is_final:
+                    raise DeployError(
+                        f"refusing to use symlink or non-directory path: {display_path}"
+                    ) from exc
+                if remaining_symlinks <= 0:
+                    raise DeployError(
+                        f"too many symlink levels while traversing ancestor: {display_path}; "
+                        "configure a canonical real directory path"
+                    ) from exc
+                target_path = _read_trusted_ancestor_symlink(current_fd, part, display_path=display_path)
+                remaining_symlinks -= 1
+                current_fd, expanded = _expand_symlink_target(
+                    current_fd, target_path, parent_display=display_path.parent
+                )
+                for item in reversed(expanded):
+                    queue.appendleft(item)
+                continue
+            os.close(current_fd)
+            current_fd = next_fd
+    except BaseException:
+        os.close(current_fd)
+        raise
+    return current_fd
+
+
+def _chown_regular_entry(
+    dir_fd: int,
+    name: str,
+    uid: int,
+    gid: int,
+    *,
+    parent_path: Path,
+    reject_non_regular: bool,
+) -> None:
+    try:
+        fd = os.open(name, _FILE_OPEN_FLAGS, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise DeployError(f"refusing to chown symlink: {parent_path / name}") from exc
+        if exc.errno in (errno.ENXIO, errno.EOPNOTSUPP):
+            if reject_non_regular:
+                raise DeployError(f"refusing to chown non-regular file: {parent_path / name}") from exc
+            return
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            if reject_non_regular:
+                raise DeployError(f"refusing to chown non-regular file: {parent_path / name}")
+            return
+        if st.st_nlink != 1:
+            if reject_non_regular:
+                raise DeployError(
+                    f"refusing to chown hard-linked file ({st.st_nlink} links): {parent_path / name}"
+                )
+            return
+        os.fchown(fd, uid, gid)
+    finally:
+        os.close(fd)
+
+
 def prepare_directories(config: DeployConfig) -> None:
+    """Create and chown ``data_dir`` and ``backup_dir`` via file descriptors.
+
+    Policy and layout assumptions:
+    - ``data_dir`` and ``backup_dir`` must be absolute canonical paths without ``..``, and both
+      final directories must be real directories (not symlinks).
+    - Intermediate ancestor symlinks are traversed only via ``O_PATH | O_NOFOLLOW`` when both the
+      symlink and its parent directory are owned by ``root``, the parent is not group- or
+      world-writable, and the target does not contain ``..``. Otherwise preparation fails closed.
+    - Database files (``<db>``, ``-wal``, ``-shm``) must be single-link regular files if present;
+      symlinks, hard-linked files, and non-regular entries raise ``DeployError``.
+    - Backup directory entries are chowned only when they are single-link regular files; symlinks
+      raise ``DeployError``, while non-regular entries (subdirectories, sockets, FIFOs) and
+      hard-linked files are skipped.
+    - Host hardening assumes Linux ``fs.protected_hardlinks=1`` and ``fs.protected_symlinks=1``
+      remain enabled for service-owned directories.
+    """
     uid = pwd.getpwnam(config.service_user).pw_uid
     gid = grp.getgrnam(config.service_group).gr_gid
-    for directory in (Path(config.data_dir), Path(config.backup_dir)):
-        directory.mkdir(parents=True, exist_ok=True)
-        os.chown(directory, uid, gid)
-        directory.chmod(0o750)
-    db = Path(config.db_path)
-    for candidate in (db, Path(f"{db}-wal"), Path(f"{db}-shm"), *Path(config.backup_dir).glob("*")):
-        if candidate.exists():
-            os.chown(candidate, uid, gid)
+    data_dir = Path(config.data_dir)
+    backup_dir = Path(config.backup_dir)
+    db_name = Path(config.db_path).name
+
+    data_dir_fd = _open_owned_dir(data_dir)
+    try:
+        os.fchown(data_dir_fd, uid, gid)
+        os.fchmod(data_dir_fd, 0o750)
+        backup_dir_fd = _open_owned_dir(backup_dir)
+        try:
+            os.fchown(backup_dir_fd, uid, gid)
+            os.fchmod(backup_dir_fd, 0o750)
+            for name in (db_name, f"{db_name}-wal", f"{db_name}-shm"):
+                _chown_regular_entry(
+                    data_dir_fd,
+                    name,
+                    uid,
+                    gid,
+                    parent_path=data_dir,
+                    reject_non_regular=True,
+                )
+            for name in os.listdir(backup_dir_fd):
+                _chown_regular_entry(
+                    backup_dir_fd,
+                    name,
+                    uid,
+                    gid,
+                    parent_path=backup_dir,
+                    reject_non_regular=False,
+                )
+        finally:
+            os.close(backup_dir_fd)
+    finally:
+        os.close(data_dir_fd)
+
     if Path(config.app_dir).stat().st_uid == uid:
         print(
             f"warning: {config.app_dir} is owned by {config.service_user}; the service could modify its "
