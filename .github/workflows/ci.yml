@@ -131,12 +131,26 @@ jobs:
             "$PROMETHEUS_IMAGE" test rules alerts.test.yml
       - name: build image
         run: docker build --tag search-iwara:ci .
-      - name: container health check
+      - name: container smoke check
         run: |
+          set -euo pipefail
           docker run -d --name si -p 8000:8000 search-iwara:ci
-          for i in $(seq 1 30); do
-            curl -fsS http://127.0.0.1:8000/readyz && exit 0
-            sleep 1
-          done
-          docker logs si
-          exit 1
+          trap 'docker rm -f si >/dev/null 2>&1 || true' EXIT
+          if ! uv run python scripts/smoke_dist.py --base-url http://127.0.0.1:8000; then
+            docker logs si
+            exit 1
+          fi
+
+  package-smoke:
+    name: Package smoke test (wheel & sdist)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+      - run: uv sync --no-dev
+      - name: Build wheel and sdist
+        run: uv build --out-dir dist
+      - name: Smoke-test wheel and sdist in clean venvs
+        run: uv run --no-dev python scripts/smoke_dist.py dist/*.whl dist/*.tar.gz

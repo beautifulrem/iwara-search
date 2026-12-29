@@ -268,3 +268,126 @@ def test_release_script_prepare_and_notes(tmp_path: Path):
 
     with pytest.raises(rel.ReleaseError, match="already contains"):
         rel.prepare_release(tmp_path, raw_version="0.3.0", release_date="2026-11-25", run_lock=False)
+
+
+def _load_smoke_dist_module():
+    import importlib.util
+    import sys
+
+    spec = importlib.util.spec_from_file_location(
+        "smoke_dist_script", REPO_ROOT / "scripts" / "smoke_dist.py"
+    )
+    assert spec is not None
+    assert spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_smoke_dist_verify_installed_package_location(tmp_path: Path):
+    smoke = _load_smoke_dist_module()
+    venv_dir = tmp_path / "venv"
+    repo_dir = tmp_path / "repo"
+    site_pkg = venv_dir / "lib" / "python3.13" / "site-packages" / "search_iwara" / "__init__.py"
+    site_pkg.parent.mkdir(parents=True)
+    site_pkg.write_text("", encoding="utf-8")
+
+    smoke.verify_installed_package_location(site_pkg, venv_dir=venv_dir, repo_root=repo_dir)
+
+    repo_pkg = repo_dir / "search_iwara" / "__init__.py"
+    repo_pkg.parent.mkdir(parents=True)
+    repo_pkg.write_text("", encoding="utf-8")
+    with pytest.raises(smoke.SmokeError, match="outside temporary venv"):
+        smoke.verify_installed_package_location(repo_pkg, venv_dir=venv_dir, repo_root=repo_dir)
+
+    non_site = venv_dir / "search_iwara" / "__init__.py"
+    non_site.parent.mkdir(parents=True)
+    non_site.write_text("", encoding="utf-8")
+    with pytest.raises(smoke.SmokeError, match="site-packages"):
+        smoke.verify_installed_package_location(non_site, venv_dir=venv_dir, repo_root=repo_dir)
+
+
+def test_smoke_dist_http_probes_pass_and_fail():
+    import threading
+    import urllib.parse
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    smoke = _load_smoke_dist_module()
+
+    responses: dict[str, tuple[int, str, bytes]] = {
+        "/readyz": (200, "application/json", b'{"status":"ok","schema":1}'),
+        "/?lang=zh-Hans": (
+            200,
+            "text/html; charset=utf-8",
+            '<html lang="zh-Hans">跳到主要内容 搜索视频 角色</html>'.encode(),
+        ),
+        "/?lang=ja": (
+            200,
+            "text/html; charset=utf-8",
+            '<html lang="ja">メインコンテンツへスキップ 動画を検索 キャラ</html>'.encode(),
+        ),
+        "/?lang=en": (
+            200,
+            "text/html; charset=utf-8",
+            b'<html lang="en">Skip to main content Search videos Characters</html>',
+        ),
+        "/static/app.js": (200, "text/javascript", b"console.log('ok');"),
+        "/static/style.css": (200, "text/css", b"body{}"),
+        "/static/theme-init.js": (200, "text/javascript", b"(() => {})();"),
+        "/static/favicon.svg": (200, "image/svg+xml", b"<svg></svg>"),
+    }
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlsplit(self.path)
+            key = f"{parsed.path}?{parsed.query}" if parsed.query else parsed.path
+            status, ctype, body = responses.get(key, (404, "text/plain", b"not found"))
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return None
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{port}"
+    try:
+        assert smoke.main(["--base-url", base_url, "--startup-timeout", "5"]) == 0
+
+        # Missing localized marker (e.g., empty locale catalog falling back to zh-Hans) must fail.
+        responses["/?lang=ja"] = (
+            200,
+            "text/html; charset=utf-8",
+            '<html lang="ja">跳到主要内容</html>'.encode(),
+        )
+        with pytest.raises(smoke.SmokeError, match="missing localized marker"):
+            smoke.probe_http_endpoints(base_url, startup_timeout=2.0)
+
+        # Untranslated key fallback must fail.
+        responses["/?lang=ja"] = (
+            200,
+            "text/html; charset=utf-8",
+            '<html lang="ja">メインコンテンツへスキップ 動画を検索 キャラ a11y.skip</html>'.encode(),
+        )
+        with pytest.raises(smoke.SmokeError, match="untranslated key"):
+            smoke.probe_http_endpoints(base_url, startup_timeout=2.0)
+
+        # Restore ja and break static asset.
+        responses["/?lang=ja"] = (
+            200,
+            "text/html; charset=utf-8",
+            '<html lang="ja">メインコンテンツへスキップ 動画を検索 キャラ</html>'.encode(),
+        )
+        responses["/static/style.css"] = (404, "text/plain", b"missing")
+        with pytest.raises(smoke.SmokeError, match="HTTP 404"):
+            smoke.probe_http_endpoints(base_url, startup_timeout=2.0)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
