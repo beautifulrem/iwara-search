@@ -641,3 +641,137 @@ def test_empty_db_mobile_onboarding_axe_and_untruncated_command(browser: Browser
         )
         assert results.violations_count == 0, results.generate_report()
         page.context.close()
+
+
+@pytest.mark.parametrize("lang", ["en", "zh-Hans", "ja"])
+@pytest.mark.parametrize("width", [320, 360])
+def test_narrow_taxonomy_rows_and_chip_wrapping_multilingual(
+    browser: Browser, taxonomy_app_url: str, lang: str, width: int
+) -> None:
+    expected_names = {
+        "CreatorWithAnUnbrokenLongIdentifierNameForNarrowViewports",
+        "OriginSeriesUnbrokenLongIdentifierWithoutSpaces2026",
+        "CharacterLongUnbrokenNameWithoutSpacesOrHyphens",
+        "SuperLongUnbrokenTaxonomyTagNameWithoutAnySpacesOrHyphens2026",
+        "Cafe\u0301Re\u0301sume\u0301CombiningMarkTag\u0308\u0301WithoutSpaces",
+        "猫",
+        "i",
+    }
+
+    context = browser.new_context(viewport={"width": width, "height": 800}, has_touch=True)
+    hermetic(context, taxonomy_app_url)
+    page = context.new_page()
+
+    # Search -> detail -> back flow preserves filters and sort while exposing .tax-chip__op on mobile
+    page.goto(f"{taxonomy_app_url}/?lang={lang}&q=taxonomy&sort=views_asc&min_views=100")
+    wait_ready(page)
+    page.locator("main .card__title a").first.click()
+    page.wait_for_url("**/movies/900**")
+    wait_ready(page)
+
+    expect(page.locator(".taxonomy.has-search-context")).to_be_visible()
+    tax_overflow = page.locator(".taxonomy").evaluate(
+        "el => ({ clientW: el.clientWidth, scrollW: el.scrollWidth, right: el.getBoundingClientRect().right })"
+    )
+    assert tax_overflow["scrollW"] <= tax_overflow["clientW"] + 1, tax_overflow
+    assert tax_overflow["right"] <= width + 0.5, tax_overflow
+    if width >= 360:
+        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+
+    # Stacked rows: <dt> sits cleanly above <dd> with zero overlap
+    row_overlaps = page.evaluate(
+        """() => {
+            const bad = [];
+            for (const row of document.querySelectorAll('.taxonomy__row')) {
+                const dt = row.querySelector('dt')?.getBoundingClientRect();
+                const dd = row.querySelector('dd')?.getBoundingClientRect();
+                if (!dt || !dd) continue;
+                if (dt.bottom > dd.top + 0.5) {
+                    bad.push({ label: row.querySelector('dt')?.textContent?.trim(), dtBottom: dt.bottom, ddTop: dd.top });
+                }
+            }
+            return bad;
+        }"""
+    )
+    assert row_overlaps == [], row_overlaps
+
+    # Chips: zero horizontal clipping, intact copyable textContent, intact aria-label, >= 44px touch targets
+    chip_report = page.evaluate(
+        """() => {
+            const names = [];
+            const clipped = [];
+            const smallOps = [];
+            const smallNames = [];
+            const missingLabels = [];
+            for (const chip of document.querySelectorAll('.tax-chip')) {
+                const nameEl = chip.querySelector('.tax-chip__name');
+                if (!nameEl) continue;
+                const text = nameEl.textContent ?? '';
+                names.push(text);
+                if (nameEl.scrollWidth > nameEl.clientWidth + 1) {
+                    clipped.push({ text, clientW: nameEl.clientWidth, scrollW: nameEl.scrollWidth });
+                }
+                const nr = nameEl.getBoundingClientRect();
+                if (!chip.classList.contains('is-static') && (nr.width < 43.5 || nr.height < 43.5)) {
+                    smallNames.push({ text, w: nr.width, h: nr.height });
+                }
+                for (const op of chip.querySelectorAll('.tax-chip__op')) {
+                    const r = op.getBoundingClientRect();
+                    if (r.width < 43.5 || r.height < 43.5) {
+                        smallOps.push({ text, op: op.dataset.taxOp, w: r.width, h: r.height });
+                    }
+                    const aria = op.getAttribute('aria-label') || '';
+                    if (!aria || !aria.includes(text)) {
+                        missingLabels.push({ text, op: op.dataset.taxOp, aria });
+                    }
+                }
+            }
+            return { names, clipped, smallOps, smallNames, missingLabels };
+        }"""
+    )
+    assert set(chip_report["names"]) == expected_names
+    assert chip_report["clipped"] == [], chip_report["clipped"]
+    assert chip_report["smallOps"] == [], chip_report["smallOps"]
+    assert chip_report["smallNames"] == [], chip_report["smallNames"]
+    assert chip_report["missingLabels"] == [], chip_report["missingLabels"]
+
+    back = page.locator("[data-back-search]")
+    expect(back).to_be_visible()
+    back.click()
+    page.wait_for_url("**q=taxonomy**")
+    assert "sort=views_asc" in page.url
+    assert "min_views=100" in page.url
+    context.close()
+
+
+def test_desktop_taxonomy_label_column_does_not_overlap_chips(
+    browser: Browser, taxonomy_app_url: str
+) -> None:
+    page = open_page(browser, taxonomy_app_url, "/movies/900?lang=en", viewport=DESKTOP, scheme="light")
+    short_link = page.locator("a.tax-chip__name").filter(has_text=re.compile("^i$"))
+    expect(short_link).to_be_visible()
+    bounds = short_link.bounding_box()
+    assert bounds is not None
+    assert min(bounds["width"], bounds["height"]) >= 24, bounds
+    overlaps = page.evaluate(
+        """() => {
+            const bad = [];
+            for (const row of document.querySelectorAll('.taxonomy__row')) {
+                const dt = row.querySelector('dt')?.getBoundingClientRect();
+                const dd = row.querySelector('dd')?.getBoundingClientRect();
+                if (!dt || !dd) continue;
+                if (dt.right > dd.left + 0.5) {
+                    bad.push({ label: row.querySelector('dt')?.textContent?.trim(), dtRight: dt.right, ddLeft: dd.left });
+                }
+            }
+            return bad;
+        }"""
+    )
+    assert overlaps == [], overlaps
+    clipped = page.evaluate(
+        """() => Array.from(document.querySelectorAll('.tax-chip__name'))
+            .filter(el => el.scrollWidth > el.clientWidth + 1)
+            .map(el => ({ text: el.textContent, clientW: el.clientWidth, scrollW: el.scrollWidth }))"""
+    )
+    assert clipped == [], clipped
+    page.context.close()

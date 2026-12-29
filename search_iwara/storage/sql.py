@@ -24,9 +24,6 @@ ENTITY_TABLES: Final[dict[EntityKind, tuple[str, str, str]]] = {
     "origins": ("origins", "movie_origins", "origin_id"),
     "characters": ("characters", "movie_characters", "character_id"),
 }
-RELATION_KINDS: Final[tuple[EntityKind, ...]] = ("tags", "origins", "characters")
-
-POPULARITY_EXPR: Final = "(COALESCE(view_count, 0) + COALESCE(favorite_count, 0) * 50)"
 
 # "Hot" decays popularity by age in hours (HN-style gravity with a 6h grace period).
 # ``published_at`` is stored in naive Asia/Tokyo (UTC+9) wall time, so compare against +9h.
