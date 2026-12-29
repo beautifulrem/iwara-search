@@ -666,3 +666,205 @@ def test_sync_latest_replay_aborts_on_parser_drift_and_robots_unavailable(store:
     with pytest.raises(RobotsUnavailableError):
         latest(store, ReplayRobotsClient(ids), stable_page_limit=2)
     assert runs(store)[-1] == ("latest", "failed")
+
+
+def test_sync_latest_replay_neighbor_respects_backoff_attempt_cap_and_last_page(store: CrawlStore):
+    ids = list(range(24, 0, -1))  # 8 pages of 3
+    options = SyncOptions(detail_workers=2, list_prefetch_pages=2, commit_every=2, detail_max_attempts=2)
+
+    # Seed catalog with pages 4 and 5 failing on initial scan.
+    asyncio.run(
+        SyncService(store, FakeClient(ids, failing_pages={4, 5}), options).sync_latest(stable_page_limit=2)
+    )
+    assert {15, 14, 13, 12, 11, 10}.isdisjoint(detailed_ids(store))
+
+    # Case 1: Page 4 is due, but adjacent page 5 still has a future next_retry_at -> do NOT fetch page 5.
+    store.conn.execute(
+        "UPDATE crawl_errors SET next_retry_at = '2000-01-01T00:00:00+00:00' "
+        "WHERE entity_type = 'listing' AND entity_id = '4'"
+    )
+    store.conn.execute(
+        "UPDATE crawl_errors SET next_retry_at = '2099-01-01T00:00:00+00:00' "
+        "WHERE entity_type = 'listing' AND entity_id = '5'"
+    )
+    backoff_client = FakeClient(ids)
+    summary = asyncio.run(SyncService(store, backoff_client, options).sync_latest(stable_page_limit=2))
+    assert summary.clean
+    assert backoff_client.page_calls == [1, 2, 4]
+    assert {15, 14, 13} <= detailed_ids(store)
+    assert {12, 11, 10}.isdisjoint(detailed_ids(store))
+    assert (
+        store.conn.execute(
+            "SELECT attempts FROM crawl_errors WHERE entity_type = 'listing' AND entity_id = '5'"
+        ).fetchone()[0]
+        == 1
+    )
+
+    # Case 2: Page 4 is due again, and adjacent page 5 has exhausted detail_max_attempts -> do NOT fetch page 5.
+    with store.transaction():
+        store.log_error(
+            entity_type="listing",
+            entity_id="4",
+            operation="list",
+            url="https://oreno3d.com/?page=4",
+            error=RetriesExhaustedError("u", 3, "HTTP 503"),
+        )
+        store.log_error(
+            entity_type="listing",
+            entity_id="5",
+            operation="list",
+            url="https://oreno3d.com/?page=5",
+            error=RetriesExhaustedError("u", 3, "HTTP 503"),
+        )
+    store.conn.execute(
+        "UPDATE crawl_errors SET next_retry_at = '2000-01-01T00:00:00+00:00' WHERE entity_type = 'listing'"
+    )
+    capped_client = FakeClient(ids)
+    summary = asyncio.run(SyncService(store, capped_client, options).sync_latest(stable_page_limit=2))
+    assert summary.clean
+    assert capped_client.page_calls == [1, 2, 4]
+    assert {12, 11, 10}.isdisjoint(detailed_ids(store))
+
+    # Case 3: Healthy neighbor page 5 remains eligible, while due page 10 (> known_last_page=8) is skipped.
+    with store.transaction():
+        store.clear_error(entity_type="listing", entity_id="5", operation="list")
+        for page in ("4", "10"):
+            store.log_error(
+                entity_type="listing",
+                entity_id=page,
+                operation="list",
+                url=f"https://oreno3d.com/?page={page}",
+                error=RetriesExhaustedError("u", 3, "HTTP 503"),
+            )
+    store.conn.execute(
+        "UPDATE crawl_errors SET next_retry_at = '2000-01-01T00:00:00+00:00' WHERE entity_type = 'listing'"
+    )
+    bounded_client = FakeClient(ids)
+    summary = asyncio.run(SyncService(store, bounded_client, options).sync_latest(stable_page_limit=2))
+    assert summary.clean
+    assert bounded_client.page_calls == [1, 2, 4, 5]
+    assert {12, 11, 10} <= detailed_ids(store)
+
+
+def test_sync_latest_interrupted_replay_recovers_pending_details_safely(store: CrawlStore):
+    ids = list(range(24, 0, -1))  # 8 pages of 3; page 4 = [15, 14, 13], page 6 = [9, 8, 7]
+    options = SyncOptions(detail_workers=1, list_prefetch_pages=2, commit_every=2, detail_max_attempts=2)
+
+    # Initial scan fails page 4 and page 6.
+    asyncio.run(
+        SyncService(store, FakeClient(ids, failing_pages={4, 6}), options).sync_latest(stable_page_limit=2)
+    )
+    assert {15, 14, 13, 9, 8, 7}.isdisjoint(detailed_ids(store))
+
+    # 1) Abort during replay: page 4 persists and clears listing:4, then page 5 triggers ParserDriftError
+    # while detail workers are blocked so [15, 14, 13] remain with NULL detail_fetched_at and no movie error.
+    store.conn.execute(
+        "UPDATE crawl_errors SET next_retry_at = '2000-01-01T00:00:00+00:00' "
+        "WHERE entity_type = 'listing' AND entity_id = '4'"
+    )
+    store.conn.execute(
+        "UPDATE crawl_errors SET next_retry_at = '2099-01-01T00:00:00+00:00' "
+        "WHERE entity_type = 'listing' AND entity_id = '6'"
+    )
+
+    class AbortAfterPage4Client(FakeClient):
+        async def fetch_listing_page(self, page: int) -> ListingPage:
+            if page == 5:
+                return ListingPage(page, self.last_page, [])  # triggers ParserDriftError
+            return await super().fetch_listing_page(page)
+
+        async def fetch_movie_detail(self, source_site_id: int) -> MovieDetail:
+            await asyncio.sleep(3600)
+            return await super().fetch_movie_detail(source_site_id)
+
+    with pytest.raises(SyncAbortedError, match="parser drift"):
+        asyncio.run(SyncService(store, AbortAfterPage4Client(ids), options).sync_latest(stable_page_limit=2))
+    assert runs(store)[-1] == ("latest", "failed")
+    assert (
+        store.conn.execute(
+            "SELECT COUNT(*) FROM crawl_errors WHERE entity_type = 'listing' AND entity_id = '4'"
+        ).fetchone()[0]
+        == 0
+    )
+    assert {15, 14, 13}.isdisjoint(detailed_ids(store))
+    assert (
+        store.conn.execute("SELECT COUNT(*) FROM crawl_errors WHERE entity_type = 'movie'").fetchone()[0] == 0
+    )
+
+    # Seed guard movies that must NOT be bypassed by pending detail recovery:
+    # 200 = in detail backoff, 201 = exhausted detail_max_attempts, 202 = suppressed.
+    with store.transaction():
+        for sid in (200, 201, 202):
+            store.upsert_movie_list_item(listing_item(sid))
+        store.log_error(
+            entity_type="movie",
+            entity_id="200",
+            operation="detail",
+            url="https://oreno3d.com/movies/200",
+            error=RetriesExhaustedError("u", 3, "HTTP 503"),
+        )
+        for _ in range(2):
+            store.log_error(
+                entity_type="movie",
+                entity_id="201",
+                operation="detail",
+                url="https://oreno3d.com/movies/201",
+                error=RetriesExhaustedError("u", 3, "HTTP 503"),
+            )
+    store.conn.execute(
+        "UPDATE crawl_errors SET next_retry_at = '2099-01-01T00:00:00+00:00' "
+        "WHERE entity_type = 'movie' AND entity_id = '200'"
+    )
+    store.conn.execute(
+        "UPDATE crawl_errors SET next_retry_at = '2000-01-01T00:00:00+00:00' "
+        "WHERE entity_type = 'movie' AND entity_id = '201'"
+    )
+    store.suppress_movies([202])
+
+    # Subsequent clean sync latest stops after [1, 2] without revisiting page 4, yet recovers [13, 14, 15]
+    # and respects detail backoff (200), attempt cap (201), and suppression (202).
+    recovery_client = FakeClient(ids)
+    recovery_summary = asyncio.run(
+        SyncService(store, recovery_client, options).sync_latest(stable_page_limit=2)
+    )
+    assert recovery_summary.clean
+    assert recovery_client.page_calls == [1, 2]
+    assert sorted(recovery_client.detail_calls) == [13, 14, 15]
+    assert {15, 14, 13} <= detailed_ids(store)
+    assert {200, 201, 202}.isdisjoint(recovery_client.detail_calls)
+
+    # 2) Cancellation during replay: page 6 persists and clears listing:6, then run is cancelled before
+    # detail workers complete; the next clean sync latest durably recovers [7, 8, 9].
+    store.conn.execute(
+        "UPDATE crawl_errors SET next_retry_at = '2000-01-01T00:00:00+00:00' "
+        "WHERE entity_type = 'listing' AND entity_id = '6'"
+    )
+
+    async def cancel_during_replay() -> None:
+        persisted = asyncio.Event()
+
+        class CancelClient(FakeClient):
+            async def fetch_movie_detail(self, source_site_id: int) -> MovieDetail:
+                persisted.set()
+                await asyncio.sleep(3600)
+                return await super().fetch_movie_detail(source_site_id)
+
+        service = SyncService(store, CancelClient(ids), options)
+        task = asyncio.create_task(service.sync_latest(stable_page_limit=2))
+        await persisted.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(cancel_during_replay())
+    assert runs(store)[-1] == ("latest", "failed")
+    assert {9, 8, 7}.isdisjoint(detailed_ids(store))
+
+    post_cancel_client = FakeClient(ids)
+    post_cancel_summary = asyncio.run(
+        SyncService(store, post_cancel_client, options).sync_latest(stable_page_limit=2)
+    )
+    assert post_cancel_summary.clean
+    assert post_cancel_client.page_calls == [1, 2]
+    assert sorted(post_cancel_client.detail_calls) == [7, 8, 9]
+    assert {9, 8, 7} <= detailed_ids(store)

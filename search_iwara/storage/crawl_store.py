@@ -541,6 +541,22 @@ class CrawlStore:
             if ASCII_DIGITS_RE.fullmatch(str(row["entity_id"])) and int(row["entity_id"]) >= 1
         ]
 
+    def failed_listing_pages(self) -> set[int]:
+        """All listing pages with an outstanding fetch error (due, backed off, or capped)."""
+
+        rows = self.conn.execute(
+            """
+            SELECT entity_id
+            FROM crawl_errors
+            WHERE entity_type = 'listing' AND operation = 'list'
+            """
+        ).fetchall()
+        return {
+            int(row["entity_id"])
+            for row in rows
+            if ASCII_DIGITS_RE.fullmatch(str(row["entity_id"])) and int(row["entity_id"]) >= 1
+        }
+
     def movies_missing_detail(self) -> list[int]:
         rows = self.conn.execute(
             """
@@ -548,6 +564,31 @@ class CrawlStore:
             WHERE status = 'active' AND detail_fetched_at IS NULL
             ORDER BY source_site_id DESC
             """
+        ).fetchall()
+        return [int(row["source_site_id"]) for row in rows]
+
+    def pending_detail_ids(self, *, limit: int) -> list[int]:
+        """Active movies never detailed yet that have no recorded detail error."""
+
+        if limit <= 0:
+            return []
+        rows = self.conn.execute(
+            """
+            SELECT m.source_site_id
+            FROM movies m
+            WHERE m.status = 'active'
+              AND m.detail_fetched_at IS NULL
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM crawl_errors ce
+                  WHERE ce.entity_type = 'movie'
+                    AND ce.operation = 'detail'
+                    AND ce.entity_id = CAST(m.source_site_id AS TEXT)
+              )
+            ORDER BY m.list_seen_at ASC, m.source_site_id ASC
+            LIMIT ?
+            """,
+            (limit,),
         ).fetchall()
         return [int(row["source_site_id"]) for row in rows]
 

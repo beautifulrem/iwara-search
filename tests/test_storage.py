@@ -229,6 +229,7 @@ def test_retryable_failed_listing_pages_filters_and_uses_index(store: CrawlStore
                 entity_type="listing", entity_id="4", operation="list", url="u/4", error=error, now=now
             )
 
+    assert store.failed_listing_pages() == {2, 4, 6}
     assert store.retryable_failed_listing_pages(max_attempts=6, now=now) == [2]
     assert store.retryable_failed_listing_pages(max_attempts=6, now=now + timedelta(hours=3)) == [2, 4, 6]
     assert store.retryable_failed_listing_pages(max_attempts=3, now=now + timedelta(days=30)) == [2, 6]
@@ -246,6 +247,59 @@ def test_retryable_failed_listing_pages_filters_and_uses_index(store: CrawlStore
         ).fetchall()
     )
     assert "idx_crawl_errors_retry" in plan
+
+
+def test_pending_detail_ids_respects_errors_suppression_and_limit(store: CrawlStore):
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    error = RuntimeError("HTTP 503")
+    with store.transaction():
+        for sid in (10, 11, 12, 13, 14, 15):
+            store.upsert_movie_list_item(
+                MovieListItem(sid, f"https://oreno3d.com/movies/{sid}", f"t{sid}", None, None, None, None)
+            )
+        store.conn.execute(
+            "UPDATE movies SET list_seen_at = '2026-01-01T00:00:00+00:00' WHERE source_site_id = 10"
+        )
+        store.conn.execute(
+            "UPDATE movies SET list_seen_at = '2026-01-01T00:05:00+00:00' WHERE source_site_id = 11"
+        )
+        # 12 is in detail backoff; 13 has exhausted attempts; 15 is missing; 16 is already detailed.
+        store.log_error(
+            entity_type="movie", entity_id="12", operation="detail", url="u/12", error=error, now=now
+        )
+        for _ in range(3):
+            store.log_error(
+                entity_type="movie", entity_id="13", operation="detail", url="u/13", error=error, now=now
+            )
+        store.mark_movie_missing(15, "https://oreno3d.com/movies/15")
+        store.apply_movie_detail(make_detail(16, title="detailed"))
+    store.suppress_movies([14])
+
+    assert store.pending_detail_ids(limit=10) == [10, 11]
+    assert store.pending_detail_ids(limit=1) == [10]
+    assert store.pending_detail_ids(limit=0) == []
+
+    plan = " ".join(
+        row["detail"]
+        for row in store.conn.execute(
+            """
+            EXPLAIN QUERY PLAN
+            SELECT m.source_site_id
+            FROM movies m
+            WHERE m.status = 'active'
+              AND m.detail_fetched_at IS NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM crawl_errors ce
+                  WHERE ce.entity_type = 'movie'
+                    AND ce.operation = 'detail'
+                    AND ce.entity_id = CAST(m.source_site_id AS TEXT)
+              )
+            ORDER BY m.list_seen_at ASC, m.source_site_id ASC
+            LIMIT 10
+            """
+        ).fetchall()
+    )
+    assert "idx_movies_detail_fetched" in plan
 
 
 def test_stale_detail_selection(store: CrawlStore):

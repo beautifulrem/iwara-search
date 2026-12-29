@@ -105,6 +105,7 @@ class SyncOptions:
     detail_refresh_window_days: int = 30
     detail_refresh_after_hours: int = 72
     detail_refresh_limit: int = 500
+    pending_detail_limit: int = 500
     resume_overlap_pages: int = 1
     listing_replay_overlap_pages: int = 1
     drift_abort_threshold: int = 5
@@ -540,6 +541,7 @@ class SyncService:
             )
 
             await pipeline.submit(self._retry_backlog())
+            await pipeline.submit(self.store.pending_detail_ids(limit=self.options.pending_detail_limit))
             await pipeline.submit(
                 self.store.stale_detail_ids(
                     window_days=self.options.detail_refresh_window_days,
@@ -560,7 +562,10 @@ class SyncService:
         progress: SyncProgress | None,
     ) -> None:
         due_pages = self.store.retryable_failed_listing_pages(max_attempts=self.options.detail_max_attempts)
+        if not due_pages:
+            return
         due_set = set(due_pages)
+        ineligible_pages = self.store.failed_listing_pages() - due_set
         pending: deque[tuple[int, bool]] = deque((page, True) for page in due_pages)
         while pending:
             if consecutive_failures >= MAX_CONSECUTIVE_PAGE_FAILURES:
@@ -569,6 +574,8 @@ class SyncService:
                 break
             page, expand_overlap = pending.popleft()
             if page in visited_pages:
+                continue
+            if known_last_page is not None and page > known_last_page:
                 continue
             succeeded, known_last_page, consecutive_failures = await self._fetch_replay_page(
                 page,
@@ -582,7 +589,11 @@ class SyncService:
             if succeeded and expand_overlap and known_last_page is not None:
                 for offset in range(self.options.listing_replay_overlap_pages, 0, -1):
                     neighbor = page + offset
-                    if neighbor <= known_last_page and neighbor not in visited_pages:
+                    if (
+                        neighbor <= known_last_page
+                        and neighbor not in visited_pages
+                        and neighbor not in ineligible_pages
+                    ):
                         pending.appendleft((neighbor, neighbor in due_set))
 
     async def _fetch_replay_page(

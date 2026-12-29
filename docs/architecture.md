@@ -106,7 +106,7 @@ See [docs/benchmarks.md](benchmarks.md) and [docs/adr/](adr/) for measured laten
 
 ### `sync latest` & `sync full`
 
-`sync latest` scans from page 1 and stops after `--stable-pages` consecutive pages containing no unseen movie IDs (or at `--max-pages` / 3 consecutive listing errors). It then replays due failed listing pages from `crawl_errors` (with a bounded forward neighbor overlap) and queues newly discovered movies, due detail retries from `crawl_errors`, and up to `SEARCH_IWARA_DETAIL_REFRESH_LIMIT` recently published works whose details are older than `SEARCH_IWARA_DETAIL_REFRESH_AFTER_HOURS`.
+`sync latest` scans from page 1 and stops after `--stable-pages` consecutive pages containing no unseen movie IDs (or at `--max-pages` / 3 consecutive listing errors). It then replays due failed listing pages from `crawl_errors` (with a bounded forward neighbor overlap) and queues newly discovered movies, due detail retries from `crawl_errors`, a bounded batch of active movies still missing details without a recorded detail error, and up to `SEARCH_IWARA_DETAIL_REFRESH_LIMIT` recently published works whose details are older than `SEARCH_IWARA_DETAIL_REFRESH_AFTER_HOURS`.
 
 `sync full` scans the catalogue in prefetch batches, advancing `sync_full_last_completed_page` only across contiguous successes. On resume, it steps back `SEARCH_IWARA_RESUME_OVERLAP_PAGES` (default `1`) and walks back up to 50 pages if upstream deletions shifted listings ahead of the checkpoint.
 
