@@ -184,77 +184,211 @@ promtool check rules /etc/prometheus/rules/search-iwara-alerts.yml
 
 `search-iwara-backup.timer` (on `systemd`) and the `backup` service (in Docker Compose) run daily using SQLite's online backup API, verify `PRAGMA quick_check` and free disk headroom before writing, and rotate older snapshots in `<db_dir>/backups` (`/data/backups` in Docker).
 
-Always stop all services that read or write the database before restoring, stage decompression into a temporary file on the same filesystem, verify both archive and SQLite integrity before touching the live database, and swap atomically with `mv`.
+> [!IMPORTANT]
+> **Rolling back from v0.3.0 to v0.2.2** requires a pre-upgrade Schema v4 snapshot.
+> Stop the web service, both sync and backup timers, and any running sync and backup jobs.
+> Keep them stopped while switching to the v0.2.2 code, dependencies and service definitions
+> and restoring the verified v4 snapshot. Reload systemd after changing the units.
+> Before restarting anything, confirm that the service points to v0.2.2. The v0.3.0 web
+> unit runs migrations at startup and would immediately upgrade the restored database to v5.
+> Archive newer compressed snapshots separately because v0.2.2 rotates only `*.sqlite3` files.
+
+Always stop all services that read or write the database before restoring, stage the backup into a unique temporary file in the same directory as the live database, verify archive integrity, SQLite integrity, expected tables, and schema version, checkpoint the existing database so committed WAL frames are not lost if replacement fails, and swap atomically with `mv`.
 
 ### Restore on a Linux Host (`systemd`)
 
-Stop the web server together with both the timers and any in-flight `sync` or `backup` service runs, stage and verify the backup, then restart the web service and timers:
+Replace `BACKUP` with the snapshot you want to restore (both `.sqlite3.gz` and uncompressed `.sqlite3` backups are supported; set `EXPECTED_SCHEMA="4"` when restoring a Schema v4 snapshot for a v0.2.2 rollback). The outer subshell uses `set -euo pipefail` so any failure during shutdown, staging, verification, checkpointing, swap, restart, or readiness polling stops the procedure without exiting your interactive shell:
 
 ```bash
-BACKUP=/opt/search-iwara/data/backups/<backup-file>.sqlite3.gz
-DB=/opt/search-iwara/data/oreno3d.sqlite3
+(
+  set -euo pipefail
 
-sudo systemctl stop \
-  search-iwara-web.service \
-  search-iwara-sync.timer search-iwara-sync.service \
-  search-iwara-backup.timer search-iwara-backup.service
+  BACKUP="/opt/search-iwara/data/backups/oreno3d-20260410T040000Z.sqlite3.gz"
+  EXPECTED_SCHEMA="5"
 
-sudo sh -e -c '
-  set -eu
-  BACKUP=$1
-  DB=$2
-  STAGE="${DB}.restore"
-  trap "rm -f -- \"\$STAGE\"" EXIT
-  gzip -t "$BACKUP"
-  gunzip -c "$BACKUP" > "$STAGE"
-  CHECK=$(sqlite3 "$STAGE" "PRAGMA quick_check;")
-  test "$CHECK" = "ok"
-  chown searchiwara:searchiwara "$STAGE"
-  chmod 0640 "$STAGE"
-  rm -f "${DB}-wal" "${DB}-shm"
-  mv "$STAGE" "$DB"
-' _ "$BACKUP" "$DB"
+  eval "$(sudo bash -eu -c '
+    . /etc/search-iwara/search-iwara.env
+    printf "APP_DIR=%q\nDB=%q\nHOST=%q\nPORT=%q\nSERVICE_USER=%q\nSERVICE_GROUP=%q\n" \
+      "${APP_DIR:-/opt/search-iwara}" \
+      "${SEARCH_IWARA_DB:-${APP_DIR:-/opt/search-iwara}/data/oreno3d.sqlite3}" \
+      "${SEARCH_IWARA_HOST:-127.0.0.1}" \
+      "${SEARCH_IWARA_PORT:-8000}" \
+      "${SEARCH_IWARA_SERVICE_USER:-searchiwara}" \
+      "${SEARCH_IWARA_SERVICE_GROUP:-searchiwara}"
+  ')"
 
-sudo systemctl start \
-  search-iwara-web.service \
-  search-iwara-sync.timer \
-  search-iwara-backup.timer
+  sudo systemctl stop \
+    search-iwara-web.service \
+    search-iwara-sync.timer search-iwara-sync.service \
+    search-iwara-backup.timer search-iwara-backup.service
 
-curl -fsS http://127.0.0.1:8000/readyz
+  sudo -u "$SERVICE_USER" -g "$SERVICE_GROUP" sh -eu -c '
+    BACKUP=$1
+    DB=$2
+    APP_DIR=$3
+    EXPECTED_SCHEMA=$4
+    STAGE=$(mktemp "${DB}.restore.XXXXXX")
+    trap '\''rm -f -- "$STAGE" "${STAGE}-wal" "${STAGE}-shm"'\'' EXIT
+
+    case "$BACKUP" in
+      *.gz)
+        gzip -t -- "$BACKUP"
+        gzip -dc -- "$BACKUP" > "$STAGE"
+        ;;
+      *)
+        cp -- "$BACKUP" "$STAGE"
+        ;;
+    esac
+    test -s "$STAGE"
+
+    "${APP_DIR}/.venv/bin/python" - "$STAGE" "$DB" "$EXPECTED_SCHEMA" <<'\''PY'\''
+import contextlib, sqlite3, sys
+from pathlib import Path
+
+stage, db, expected_schema = Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3])
+if not stage.is_file() or stage.stat().st_size == 0:
+    raise SystemExit("staged backup is empty")
+
+required = {"movies", "authors", "tags", "origins", "characters", "crawl_state", "app_meta"}
+with contextlib.closing(sqlite3.connect(f"{stage.resolve().as_uri()}?mode=ro", uri=True)) as conn:
+    qc = conn.execute("PRAGMA quick_check").fetchall()
+    if qc != [("ok",)]:
+        raise SystemExit(f"staged backup failed quick_check: {qc}")
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = '\''table'\''")}
+    missing = sorted(required - tables)
+    if missing:
+        raise SystemExit(f"staged backup missing Search Iwara tables: {missing}")
+    version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    if version != expected_schema:
+        raise SystemExit(f"staged backup schema v{version} != expected v{expected_schema}")
+
+if db.exists():
+    with contextlib.closing(sqlite3.connect(db, timeout=5)) as live:
+        busy, log, ckpt = live.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        if busy != 0 or (log != -1 and ckpt != log):
+            raise SystemExit(f"old database checkpoint incomplete: busy={busy} log={log} checkpointed={ckpt}")
+PY
+
+    chmod 0640 "$STAGE"
+    rm -f -- "${DB}-wal" "${DB}-shm"
+    mv -f -- "$STAGE" "$DB"
+  ' _ "$BACKUP" "$DB" "$APP_DIR" "$EXPECTED_SCHEMA"
+
+  sudo systemctl start \
+    search-iwara-web.service \
+    search-iwara-sync.timer \
+    search-iwara-backup.timer
+
+  case "$HOST" in
+    0.0.0.0) READY_HOST="127.0.0.1" ;;
+    ::)      READY_HOST="[::1]" ;;
+    *:*)     READY_HOST="[${HOST}]" ;;
+    *)       READY_HOST="$HOST" ;;
+  esac
+
+  READY=0
+  for _ in $(seq 1 30); do
+    if curl -fsS --max-time 2 "http://${READY_HOST}:${PORT}/readyz"; then
+      READY=1
+      break
+    fi
+    sleep 1
+  done
+  test "$READY" -eq 1
+)
 ```
 
-- For an uncompressed `.sqlite3` backup, replace the `gzip -t` and `gunzip -c` lines with `cp "$BACKUP" "$STAGE"`.
-- If the `sqlite3` CLI is not installed on the host, replace the `CHECK=...` / `test` lines with `/opt/search-iwara/.venv/bin/python -c "import sqlite3, sys; rows = sqlite3.connect(sys.argv[1]).execute(\"PRAGMA quick_check\").fetchall(); assert rows == [(\"ok\",)], rows" "$STAGE"`.
+- File operations run as `searchiwara:searchiwara`, so the staged and swapped database keeps the expected ownership automatically.
+- If the existing live database is already corrupted and `PRAGMA wal_checkpoint(TRUNCATE)` fails, move `${DB}`, `${DB}-wal`, and `${DB}-shm` aside into a separate recovery directory first before running the restore.
+- For a release rollback (such as v0.3.0 to v0.2.2), omit the `systemctl start` and `/readyz` steps until you have switched to the target release's code, dependencies, and units (and run `sudo systemctl daemon-reload`), keeping services stopped until the target release is selected.
 
 ### Restore with Docker Compose
 
-From the directory containing `compose.yaml`, list available snapshots if needed (`docker compose exec backup ls -la /data/backups`), stop all Compose services, stage and verify the restore inside the `search-iwara-data` volume (`/data`) using a one-off container, and restart the stack:
+From the directory containing `compose.yaml`, list available snapshots if needed (`docker compose exec backup ls -la /data/backups`), then replace `BACKUP` with the snapshot path inside `/data/backups` (both `.sqlite3.gz` and uncompressed `.sqlite3` backups are supported; set `EXPECTED_SCHEMA="4"` for a v0.2.2 rollback):
 
 ```bash
-BACKUP=/data/backups/<backup-file>.sqlite3.gz
+(
+  set -euo pipefail
 
-docker compose stop
+  BACKUP="/data/backups/oreno3d-20260410T040000Z.sqlite3.gz"
+  EXPECTED_SCHEMA="5"
 
-docker compose run --rm --no-deps web sh -e -c '
-  set -eu
-  BACKUP=$1
-  DB=/data/oreno3d.sqlite3
-  STAGE="${DB}.restore"
-  trap "rm -f -- \"\$STAGE\"" EXIT
-  gzip -t "$BACKUP"
-  gunzip -c "$BACKUP" > "$STAGE"
-  python -c "import sqlite3, sys; rows = sqlite3.connect(sys.argv[1]).execute(\"PRAGMA quick_check\").fetchall(); assert rows == [(\"ok\",)], rows" "$STAGE"
-  chmod 0640 "$STAGE"
-  rm -f "${DB}-wal" "${DB}-shm"
-  mv "$STAGE" "$DB"
-' _ "$BACKUP"
+  docker compose stop
 
-docker compose up -d
+  docker compose run --rm --no-deps web sh -eu -c '
+    BACKUP=$1
+    DB=/data/oreno3d.sqlite3
+    EXPECTED_SCHEMA=$2
+    STAGE=$(mktemp "${DB}.restore.XXXXXX")
+    trap '\''rm -f -- "$STAGE" "${STAGE}-wal" "${STAGE}-shm"'\'' EXIT
 
-curl -fsS "http://127.0.0.1:${SEARCH_IWARA_PORT:-8000}/readyz"
+    case "$BACKUP" in
+      *.gz)
+        gzip -t -- "$BACKUP"
+        gzip -dc -- "$BACKUP" > "$STAGE"
+        ;;
+      *)
+        cp -- "$BACKUP" "$STAGE"
+        ;;
+    esac
+    test -s "$STAGE"
+
+    python - "$STAGE" "$DB" "$EXPECTED_SCHEMA" <<'\''PY'\''
+import contextlib, sqlite3, sys
+from pathlib import Path
+
+stage, db, expected_schema = Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3])
+if not stage.is_file() or stage.stat().st_size == 0:
+    raise SystemExit("staged backup is empty")
+
+required = {"movies", "authors", "tags", "origins", "characters", "crawl_state", "app_meta"}
+with contextlib.closing(sqlite3.connect(f"{stage.resolve().as_uri()}?mode=ro", uri=True)) as conn:
+    qc = conn.execute("PRAGMA quick_check").fetchall()
+    if qc != [("ok",)]:
+        raise SystemExit(f"staged backup failed quick_check: {qc}")
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = '\''table'\''")}
+    missing = sorted(required - tables)
+    if missing:
+        raise SystemExit(f"staged backup missing Search Iwara tables: {missing}")
+    version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    if version != expected_schema:
+        raise SystemExit(f"staged backup schema v{version} != expected v{expected_schema}")
+
+if db.exists():
+    with contextlib.closing(sqlite3.connect(db, timeout=5)) as live:
+        busy, log, ckpt = live.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        if busy != 0 or (log != -1 and ckpt != log):
+            raise SystemExit(f"old database checkpoint incomplete: busy={busy} log={log} checkpointed={ckpt}")
+PY
+
+    chmod 0640 "$STAGE"
+    rm -f -- "${DB}-wal" "${DB}-shm"
+    mv -f -- "$STAGE" "$DB"
+  ' _ "$BACKUP" "$EXPECTED_SCHEMA"
+
+  docker compose up -d
+
+  LISTEN=$(docker compose port web 8000 | head -n 1)
+  test -n "$LISTEN"
+  case "$LISTEN" in
+    0.0.0.0:*) LISTEN="127.0.0.1:${LISTEN#0.0.0.0:}" ;;
+    \[::\]:*)  LISTEN="[::1]:${LISTEN#\[::\]:}" ;;
+  esac
+
+  READY=0
+  for _ in $(seq 1 30); do
+    if curl -fsS --max-time 2 "http://${LISTEN}/readyz"; then
+      READY=1
+      break
+    fi
+    sleep 1
+  done
+  test "$READY" -eq 1
+)
 ```
 
 - The container runs as `searchiwara:searchiwara` (UID/GID `10001`), so files staged inside `/data` keep the expected volume ownership automatically.
-- For an uncompressed `.sqlite3` backup, replace the `gzip -t` and `gunzip -c` lines with `cp "$BACKUP" "$STAGE"`.
+- `docker compose port web 8000` resolves the effective host listener (including `SEARCH_IWARA_PORT` set in `.env`) instead of assuming port `8000`.
+- For a release rollback (such as v0.3.0 to v0.2.2), omit `docker compose up -d` and `/readyz` until you have pinned the target `SEARCH_IWARA_IMAGE` in `.env`, keeping all Compose services stopped until the target release is selected.
 
 For common deployment issues, see [docs/troubleshooting.md](troubleshooting.md).
