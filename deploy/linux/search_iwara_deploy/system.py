@@ -20,6 +20,8 @@ from .config import (
     WEB_UNIT,
     DeployConfig,
     Paths,
+    atomic_write_files,
+    atomic_write_text,
     config_env_values,
     validate_config,
     write_env_file,
@@ -185,11 +187,9 @@ def migrate_database(config: DeployConfig) -> None:
 
 
 def write_units(config: DeployConfig, paths: Paths) -> None:
-    paths.systemd_dir.mkdir(parents=True, exist_ok=True)
-    for unit, text in render_units(config, paths).items():
-        target = paths.systemd_dir / unit
-        target.write_text(text, encoding="utf-8")
-        target.chmod(0o644)
+    units = render_units(config, paths)
+    entries = [(paths.systemd_dir / unit, text, 0o644) for unit, text in units.items()]
+    atomic_write_files(entries)
 
 
 # --- nginx ----------------------------------------------------------------------------------
@@ -247,11 +247,11 @@ def apply_nginx(config: DeployConfig, paths: Paths) -> None:
         raise DeployError(
             "nginx mode selected but nginx is not installed (install.sh installs it automatically)."
         )
-    previous = paths.nginx_site.read_text(encoding="utf-8") if paths.nginx_site.exists() else None
-    disabled_default = disable_stock_default_site(config, paths)
-    paths.nginx_site.parent.mkdir(parents=True, exist_ok=True)
     version = parse_nginx_version(shell.nginx_version_output())
-    paths.nginx_site.write_text(render_nginx_config(config, version), encoding="utf-8")
+    rendered = render_nginx_config(config, version)
+    previous = paths.nginx_site.read_text(encoding="utf-8") if paths.nginx_site.exists() else None
+    atomic_write_text(paths.nginx_site, rendered, mode=0o644)
+    disabled_default = disable_stock_default_site(config, paths)
     if paths.nginx_enabled is not None:
         paths.nginx_enabled.parent.mkdir(parents=True, exist_ok=True)
         if paths.nginx_enabled.is_symlink() or paths.nginx_enabled.exists():
@@ -261,9 +261,9 @@ def apply_nginx(config: DeployConfig, paths: Paths) -> None:
         shell.run(["nginx", "-t"])
     except subprocess.CalledProcessError as exc:
         if previous is None:
-            paths.nginx_site.unlink()
+            paths.nginx_site.unlink(missing_ok=True)
         else:
-            paths.nginx_site.write_text(previous, encoding="utf-8")
+            atomic_write_text(paths.nginx_site, previous, mode=0o644)
         if disabled_default is not None:
             disabled_default[0].symlink_to(disabled_default[1])
         raise DeployError("nginx -t rejected the new site config; the previous config was restored.") from exc

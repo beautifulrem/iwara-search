@@ -11,7 +11,8 @@ import os
 import re
 import secrets
 import shutil
-from collections.abc import Callable, Mapping
+import tempfile
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any, Final
@@ -257,14 +258,51 @@ def render_env_file(config: DeployConfig) -> str:
     return "\n".join(lines) + "\n"
 
 
-def write_env_file(path: Path, config: DeployConfig) -> None:
+def _stage_text_file(path: Path, content: str, *, mode: int) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = -1
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        if fd != -1:
+            os.close(fd)
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return tmp_path
+
+
+def atomic_write_text(path: Path, content: str, *, mode: int) -> None:
+    tmp_path = _stage_text_file(path, content, mode=mode)
+    try:
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def atomic_write_files(entries: Sequence[tuple[Path, str, int]]) -> None:
+    staged: list[tuple[Path, Path]] = []
+    try:
+        for path, content, mode in entries:
+            staged.append((_stage_text_file(path, content, mode=mode), path))
+        for tmp_path, path in staged:
+            os.replace(tmp_path, path)
+    except BaseException:
+        for tmp_path, _ in staged:
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def write_env_file(path: Path, config: DeployConfig) -> None:
     # 0600 root: systemd reads EnvironmentFile= before dropping privileges, and the file
     # holds secrets (alert webhook URL, metrics token).
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(render_env_file(config))
-    path.chmod(0o600)
+    atomic_write_text(path, render_env_file(config), mode=0o600)
 
 
 def migrate_legacy_env(values: Mapping[str, str]) -> tuple[dict[str, str], list[str]]:

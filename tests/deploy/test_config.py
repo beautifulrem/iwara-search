@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import errno
+import io
+import os
+
 import pytest
 from search_iwara_deploy import config as cfg
 from search_iwara_deploy.config import Paths
@@ -138,3 +142,80 @@ def test_metrics_token_is_generated_only_for_public_binds():
         private = make_config(deploy_mode=mode, web_host=host, metrics_token="")
         assert not cfg.ensure_metrics_token(private)
         assert private.metrics_token == ""
+
+
+def test_write_env_file_preserves_existing_secrets_on_enospc(paths: Paths, monkeypatch: pytest.MonkeyPatch):
+    original_config = make_config(
+        metrics_token="original-secret-token-0123456789",
+        alert_webhook="https://ntfy.sh/original-secret",
+    )
+    cfg.write_env_file(paths.env_file, original_config)
+    original_text = paths.env_file.read_text(encoding="utf-8")
+
+    real_fdopen = os.fdopen
+
+    class PartialEnospcWriter:
+        def __init__(self, inner: io.TextIOWrapper) -> None:
+            self._inner = inner
+
+        def __enter__(self) -> PartialEnospcWriter:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            self._inner.close()
+
+        def write(self, data: str) -> int:
+            self._inner.write(data[:32])
+            self._inner.flush()
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        def flush(self) -> None:
+            self._inner.flush()
+
+        def fileno(self) -> int:
+            return self._inner.fileno()
+
+    monkeypatch.setattr(
+        os,
+        "fdopen",
+        lambda fd, mode="r", *args, **kwargs: PartialEnospcWriter(real_fdopen(fd, mode, *args, **kwargs)),
+    )
+
+    updated_config = make_config(
+        metrics_token="updated-secret-token-9876543210",
+        alert_webhook="https://ntfy.sh/updated-secret",
+    )
+    with pytest.raises(OSError) as exc_info:
+        cfg.write_env_file(paths.env_file, updated_config)
+    assert exc_info.value.errno == errno.ENOSPC
+
+    # Existing env file and its 0600 permissions are intact, with zero leftover temp files.
+    assert paths.env_file.read_text(encoding="utf-8") == original_text
+    assert paths.env_file.stat().st_mode & 0o777 == 0o600
+    assert list(paths.env_file.parent.iterdir()) == [paths.env_file]
+
+    # Retry succeeds cleanly once disk space is available.
+    monkeypatch.undo()
+    cfg.write_env_file(paths.env_file, updated_config)
+    assert cfg.load_config(paths)[0] == updated_config
+    assert paths.env_file.stat().st_mode & 0o777 == 0o600
+    assert list(paths.env_file.parent.iterdir()) == [paths.env_file]
+
+
+def test_atomic_write_text_cleans_up_temp_file_on_replace_failure(
+    paths: Paths, monkeypatch: pytest.MonkeyPatch
+):
+    paths.env_file.write_text("existing-secret\n", encoding="utf-8")
+    paths.env_file.chmod(0o600)
+
+    def fail_replace(src: object, dst: object) -> None:
+        raise OSError(errno.EIO, "replace failed")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    with pytest.raises(OSError) as exc_info:
+        cfg.atomic_write_text(paths.env_file, "new-content\n", mode=0o600)
+    assert exc_info.value.errno == errno.EIO
+
+    assert paths.env_file.read_text(encoding="utf-8") == "existing-secret\n"
+    assert paths.env_file.stat().st_mode & 0o777 == 0o600
+    assert list(paths.env_file.parent.iterdir()) == [paths.env_file]
