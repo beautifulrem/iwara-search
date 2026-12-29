@@ -334,7 +334,7 @@ def test_non_trigram_fallback_and_build_where_contract(fts_conn: sqlite3.Connect
 
 
 def test_exists_query_plan_uses_covering_sort_index(fts_conn: sqlite3.Connection) -> None:
-    """Correlated EXISTS clause must drive from the covering sort index without a temp B-tree."""
+    """Bounded EXISTS CTE must drive from the covering sort index without a temp B-tree."""
 
     store = SearchStore(fts_conn)
     flt = SearchFilters(q="初音 dance", title_mode="any", sort="published_desc")
@@ -344,11 +344,305 @@ def test_exists_query_plan_uses_covering_sort_index(fts_conn: sqlite3.Connection
     eqp = [
         str(r[3])
         for r in fts_conn.execute(
-            f"EXPLAIN QUERY PLAN SELECT m.id FROM movies m "
-            f"WHERE m.status = 'active' AND {exists_clause} "
-            f"ORDER BY {SORT_CLAUSES[flt.sort]} LIMIT 36",
+            f"""
+            EXPLAIN QUERY PLAN
+            WITH w AS MATERIALIZED (
+                SELECT m.id
+                FROM movies m
+                WHERE m.status = 'active'
+                ORDER BY {SORT_CLAUSES[flt.sort]}
+                LIMIT 64 OFFSET 0
+            )
+            SELECT w.id
+            FROM w
+            CROSS JOIN movies m ON m.id = w.id
+            WHERE m.status = 'active' AND {exists_clause}
+            LIMIT 36
+            """,
             exists_params,
         ).fetchall()
     ]
     assert any("idx_movies_published" in line for line in eqp), f"Unexpected plan: {eqp}"
     assert not any("TEMP B-TREE" in line for line in eqp), f"Unexpected temp B-tree: {eqp}"
+
+
+@pytest.fixture(scope="module")
+def skewed_2k_conn(tmp_path_factory: pytest.TempPathFactory) -> sqlite3.Connection:
+    """Production-threshold (6,000-row) fixture exercising FTS_HIGH_CARDINALITY_PROBE = 2,000.
+
+    * Rows 1..2000 (oldest): title ``"aa dance"`` (hits the real 2,000-hit threshold).
+    * Rows 2001..6000 (newer): title ``"other"`` (creates a 4,000-row sparse leading window
+      under ``published_desc`` that exceeds ``FTS_EXISTS_MAX_SCAN``).
+    * Rows 1..50 also have ``view_count >= 1_000_000`` for selective range-filter tests.
+    """
+
+    from search_iwara.storage.search_index import rebuild_all_indexes
+
+    path: Path = tmp_path_factory.mktemp("fts_skewed") / "skewed.sqlite3"
+    conn = connect(path)
+    migrate(conn)
+    conn.execute("BEGIN")
+    conn.executemany(
+        """
+        INSERT INTO movies (
+            id, source_site_id, oreno3d_url, title, published_at, view_count, favorite_count, status
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'active')
+        """,
+        (
+            (
+                i,
+                i,
+                f"https://oreno3d.com/movies/{i}",
+                "aa dance" if i <= 2_000 else "other",
+                f"2020-01-01 00:00:{i:06d}",
+                1_000_000 + i if i <= 50 else i,
+                0,
+            )
+            for i in range(1, 6_001)
+        ),
+    )
+    conn.execute("COMMIT")
+    rebuild_all_indexes(conn)
+    ro = connect(path, readonly=True)
+    yield ro
+    ro.close()
+    conn.close()
+
+
+def test_sparse_sort_window_production_threshold_falls_back_bounded(
+    skewed_2k_conn: sqlite3.Connection,
+) -> None:
+    """Production 2,000-hit threshold: sparse leading window must abort after pilot and fall back to IN."""
+
+    store = SearchStore(skewed_2k_conn)
+
+    # 1. dance, newest first: 2,000 hits at oldest tail, 4,000 non-matches at newest head.
+    flt_desc = SearchFilters(q="dance", sort="published_desc")
+    fts_desc = store._fts_spec(flt_desc)
+    assert fts_desc is not None
+    assert store._fts_is_high_cardinality(fts_desc) is True
+    assert (
+        store._fetch_page_ids_fts_bounded(
+            fts_desc,
+            "m.status = 'active'",
+            [],
+            sort_sql=SORT_CLAUSES["published_desc"],
+            page=1,
+            page_size=36,
+        )
+        is None
+    )
+    _assert_parity(store, flt_desc, page=1, page_size=36, max_results=10_000)
+
+    # 2. aa dance, ANY, oldest first: hits are at the head -> bounded EXISTS succeeds + UNION count exact.
+    flt_any_asc = SearchFilters(q="aa dance", title_mode="any", sort="published_asc")
+    fts_any = store._fts_spec(flt_any_asc)
+    assert fts_any is not None
+    bounded_ids = store._fetch_page_ids_fts_bounded(
+        fts_any,
+        "m.status = 'active'",
+        [],
+        sort_sql=SORT_CLAUSES["published_asc"],
+        page=1,
+        page_size=36,
+    )
+    assert bounded_ids is not None
+    assert len(bounded_ids) == 36
+    _assert_parity(store, flt_any_asc, page=1, page_size=36, max_results=10_000)
+
+    # 3. aa dance, ANY, newest first: sparse head -> falls back cleanly with exact count.
+    flt_any_desc = SearchFilters(q="aa dance", title_mode="any", sort="published_desc")
+    _assert_parity(store, flt_any_desc, page=1, page_size=36, max_results=10_000)
+
+    # 4. Exact max_results + 1 cap boundaries on the 2,000-row overlapping mixed ANY set.
+    for cap in (1_999, 2_000, 2_001):
+        _assert_parity(store, flt_any_asc, page=1, page_size=36, max_results=cap)
+
+
+def test_bounded_exists_stage2_success_and_fallback(tmp_path: Path) -> None:
+    """Exercise Stage-2 continuation succeeding on medium density and falling back when density drops."""
+
+    from search_iwara.storage.search_index import rebuild_all_indexes
+
+    db_path = tmp_path / "stage2.sqlite3"
+    conn = connect(db_path)
+    migrate(conn)
+    conn.execute("BEGIN")
+    rows = []
+    for i in range(1, 3_001):
+        tokens = []
+        # "mediumterm": 1 in 6 rows -> ~10 hits in first 64 (passes pilot >= 4), 36 hits within ~216 rows.
+        if i % 6 == 0:
+            tokens.append("mediumterm")
+        # "frontsparse": 5 hits in newest 64 rows (passes pilot >= 4), then gap of 2,000 rows, then 2,000 hits.
+        if i >= 2_996 or i <= 2_000:
+            tokens.append("frontsparse")
+        rows.append(
+            (
+                i,
+                i,
+                f"https://oreno3d.com/movies/{i}",
+                " ".join(tokens) if tokens else "plain",
+                f"2020-01-01 00:00:{i:06d}",
+                i,
+                0,
+            )
+        )
+    conn.executemany(
+        """
+        INSERT INTO movies (
+            id, source_site_id, oreno3d_url, title, published_at, view_count, favorite_count, status
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'active')
+        """,
+        rows,
+    )
+    conn.execute("COMMIT")
+    rebuild_all_indexes(conn)
+    store = SearchStore(conn)
+
+    # Stage-2 continuation succeeds (pilot < 36, pilot >= 4, stage 2 reaches 36 within budget).
+    flt_med = SearchFilters(q="mediumterm", sort="published_desc")
+    fts_med = store._fts_spec(flt_med)
+    assert fts_med is not None
+    med_ids = store._fetch_page_ids_fts_bounded(
+        fts_med,
+        "m.status = 'active'",
+        [],
+        sort_sql=SORT_CLAUSES["published_desc"],
+        page=1,
+        page_size=36,
+    )
+    assert med_ids is not None
+    assert len(med_ids) == 36
+    _assert_parity(store, flt_med, page=1, page_size=36, max_results=10_000)
+
+    # Stage-2 continuation runs out of budget and falls back to IN.
+    flt_sparse = SearchFilters(q="frontsparse", sort="published_desc")
+    fts_sparse = store._fts_spec(flt_sparse)
+    assert fts_sparse is not None
+    assert store._fts_is_high_cardinality(fts_sparse) is True
+    assert (
+        store._fetch_page_ids_fts_bounded(
+            fts_sparse,
+            "m.status = 'active'",
+            [],
+            sort_sql=SORT_CLAUSES["published_desc"],
+            page=1,
+            page_size=36,
+        )
+        is None
+    )
+    _assert_parity(store, flt_sparse, page=1, page_size=36, max_results=10_000)
+    conn.close()
+
+
+def test_selective_structured_range_filter_bypasses_fts_driver(
+    skewed_2k_conn: sqlite3.Connection,
+) -> None:
+    """Highly selective indexed range filters (e.g. min_views=1M) must fall back to the baseline plan."""
+
+    store = SearchStore(skewed_2k_conn)
+
+    # Selective: only 50 rows out of 6,000 have view_count >= 1_000_000.
+    flt_sel_single = SearchFilters(q="dance", min_views=1_000_000, sort="published_desc")
+    flt_sel_any = SearchFilters(q="aa dance", title_mode="any", min_views=1_000_000, sort="published_desc")
+    _, _, _, range_clauses, range_params = store._build_non_text_where(flt_sel_any)
+    assert store._has_selective_range_filter(range_clauses, range_params) is True
+    for flt in (flt_sel_single, flt_sel_any):
+        _assert_parity(store, flt, page=1, page_size=36, max_results=10_000)
+        _assert_parity(store, flt, page=2, page_size=36, max_results=10_000)
+        _assert_parity(store, flt, page=1, page_size=36, max_results=50)
+        _assert_parity(store, flt, page=1, page_size=36, max_results=49)
+
+    # Non-selective: all 6,000 rows have published_at >= '2020-01-01'.
+    flt_broad = SearchFilters(
+        q="aa dance", title_mode="any", published_from="2020-01-01", sort="published_asc"
+    )
+    _, _, _, broad_clauses, broad_params = store._build_non_text_where(flt_broad)
+    assert store._has_selective_range_filter(broad_clauses, broad_params) is False
+    _assert_parity(store, flt_broad, page=1, page_size=36, max_results=10_000)
+
+
+def test_mixed_any_count_consistent_during_concurrent_index_refresh(tmp_path: Path) -> None:
+    """Mixed-ANY count must read under one SQLite snapshot even if a writer refreshes FTS mid-count."""
+
+    from search_iwara.storage.search_index import rebuild_all_indexes
+
+    db_path = tmp_path / "concurrent_refresh.sqlite3"
+    writer = connect(db_path)
+    migrate(writer)
+    writer.execute("BEGIN")
+    writer.executemany(
+        """
+        INSERT INTO movies (
+            id, source_site_id, oreno3d_url, title, published_at, view_count, favorite_count, status
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'active')
+        """,
+        (
+            (i, i, f"https://oreno3d.com/movies/{i}", "aa", f"2026-01-01 00:00:{i:02d}", i, 0)
+            for i in range(1, 11)
+        ),
+    )
+    writer.execute("COMMIT")
+    rebuild_all_indexes(writer)
+
+    reader = connect(db_path, readonly=True)
+    store = SearchStore(reader)
+    flt = SearchFilters(q="aa dance", title_mode="any")
+    fts = store._fts_spec(flt)
+    assert fts is not None
+
+    refreshed = False
+    orig_stream_count = store._fts_stream_count
+
+    def _stream_count_with_concurrent_refresh(
+        table: str,
+        match_expr: str,
+        non_text_where: str,
+        non_text_params: list[object],
+        *,
+        limit: int,
+    ) -> int:
+        nonlocal refreshed
+        result = orig_stream_count(table, match_expr, non_text_where, non_text_params, limit=limit)
+        if not refreshed:
+            refreshed = True
+            # Atomically move all 10 movies from short branch ("aa") to long branch ("dance").
+            # True union size remains 10 both before and after this commit.
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute("UPDATE movies SET title = 'dance'")
+            writer.execute("DELETE FROM movie_search_short")
+            writer.execute("DELETE FROM movie_search")
+            writer.executemany(
+                "INSERT INTO movie_search (rowid, title, keywords) VALUES (?, 'dance', '')",
+                ((i,) for i in range(1, 11)),
+            )
+            writer.execute("COMMIT")
+        return result
+
+    store._fts_stream_count = _stream_count_with_concurrent_refresh  # type: ignore[method-assign]
+
+    # Must see consistent snapshot 1 (total=10, capped=False), never double-counted 20 -> (15, True).
+    total_during, capped_during = store._bounded_count_fts(fts, "m.status = 'active'", [], max_results=15)
+    assert refreshed is True
+    assert (total_during, capped_during) == (10, False)
+    assert not reader.in_transaction
+
+    # Subsequent count sees snapshot 2 (0 in short, 10 in long) and still returns (10, False).
+    total_after, capped_after = store._bounded_count_fts(fts, "m.status = 'active'", [], max_results=15)
+    assert (total_after, capped_after) == (10, False)
+
+    # Also verify _read_snapshot respects an already-open caller transaction.
+    reader.execute("BEGIN")
+    try:
+        total_in_tx, capped_in_tx = store._bounded_count_fts(fts, "m.status = 'active'", [], max_results=15)
+        assert (total_in_tx, capped_in_tx) == (10, False)
+        assert reader.in_transaction
+    finally:
+        reader.execute("ROLLBACK")
+
+    reader.close()
+    writer.close()
