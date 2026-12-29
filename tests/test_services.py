@@ -949,6 +949,16 @@ def test_sync_latest_replay_persists_deferred_overlap_when_max_pages_exhausted(s
     assert tight_client.page_calls == [1, 2]
     assert {14, 13}.isdisjoint(detailed_ids(store))
 
+    # Cancelling while the deferred request is still in flight must not mark it complete.
+    class InterruptedClient(FakeClient):
+        async def fetch_listing_page(self, page: int) -> ListingPage:
+            if page == 5:
+                raise asyncio.CancelledError
+            return await super().fetch_listing_page(page)
+
+    with pytest.raises(asyncio.CancelledError):
+        latest(store, InterruptedClient(shifted_ids), stable_page_limit=2)
+
     # 5. The next uncapped run fetches [1, 2, 5] (no cascade to page 6) and recovers 14 and 13.
     uncapped_client = FakeClient(shifted_ids)
     uncapped_summary = latest(store, uncapped_client, stable_page_limit=2)

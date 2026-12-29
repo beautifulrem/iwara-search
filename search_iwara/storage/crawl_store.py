@@ -594,33 +594,17 @@ class CrawlStore:
             return []
         rows = self.conn.execute(
             """
-            SELECT source_site_id
-            FROM (
-                SELECT m.source_site_id, m.list_seen_at
-                FROM movies m
-                WHERE m.status = 'active'
-                  AND m.detail_fetched_at IS NULL
-                  AND NOT EXISTS (
-                      SELECT 1
-                      FROM crawl_errors ce
-                      WHERE ce.entity_type = 'movie'
-                        AND ce.operation = 'detail'
-                        AND ce.entity_id = CAST(m.source_site_id AS TEXT)
-                  )
-                UNION ALL
-                SELECT m.source_site_id, m.list_seen_at
-                FROM movies m
-                WHERE m.status = 'missing'
-                  AND m.detail_fetched_at IS NULL
-                  AND NOT EXISTS (
-                      SELECT 1
-                      FROM crawl_errors ce
-                      WHERE ce.entity_type = 'movie'
-                        AND ce.operation = 'detail'
-                        AND ce.entity_id = CAST(m.source_site_id AS TEXT)
-                  )
-            )
-            ORDER BY list_seen_at ASC, source_site_id ASC
+            SELECT m.source_site_id
+            FROM movies m
+            WHERE m.status IN ('active', 'missing')
+              AND m.detail_fetched_at IS NULL
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM crawl_errors ce
+                  WHERE ce.entity_type = 'movie' AND ce.operation = 'detail'
+                    AND ce.entity_id = CAST(m.source_site_id AS TEXT)
+              )
+            ORDER BY m.list_seen_at ASC, m.source_site_id ASC
             LIMIT ?
             """,
             (limit,),

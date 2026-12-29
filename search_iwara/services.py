@@ -599,28 +599,34 @@ class SyncService:
         if not due_pages and not deferred_overlap:
             return
         due_set = set(due_pages)
-        ineligible_pages = self.store.failed_listing_pages() - due_set
+        failed_pages = self.store.failed_listing_pages()
+        ineligible_pages = failed_pages - due_set
         pending: deque[tuple[int, bool]] = deque((page, True) for page in due_pages)
-        pending.extend((page, False) for page in deferred_overlap if page not in due_set | ineligible_pages)
+        pending.extend((page, False) for page in deferred_overlap if page not in failed_pages)
         try:
             while pending:
                 if consecutive_failures >= MAX_CONSECUTIVE_PAGE_FAILURES:
                     break
                 if max_pages is not None and summary.pages_checked >= max_pages:
                     break
-                page, expand_overlap = pending.popleft()
+                # Leave the request in the queue until it has a result. Cancellation
+                # and robots failures must preserve a deferred page for the next run.
+                page, expand_overlap = pending[0]
                 if page in visited_pages or (known_last_page is not None and page > known_last_page):
+                    pending.popleft()
                     continue
-                succeeded, known_last_page, consecutive_failures = await self._fetch_replay_page(
+                ids, known_last_page, consecutive_failures = await self._fetch_replay_page(
                     page,
                     summary=summary,
-                    pipeline=pipeline,
-                    visited_pages=visited_pages,
                     known_last_page=known_last_page,
                     consecutive_failures=consecutive_failures,
                     progress=progress,
                 )
-                if succeeded and expand_overlap:
+                pending.popleft()
+                visited_pages.add(page)
+                if ids is None:
+                    continue
+                if expand_overlap:
                     self._queue_replay_overlap(
                         pending,
                         page,
@@ -629,6 +635,9 @@ class SyncService:
                         due_set=due_set,
                         ineligible_pages=ineligible_pages,
                     )
+                # Schedule any overlap before yielding to the detail workers. The
+                # retry backlog handles recorded detail failures after replay.
+                await pipeline.submit(self.store.without_detail_errors(ids))
         finally:
             remaining_overlap = sorted(
                 {
@@ -648,15 +657,12 @@ class SyncService:
         page: int,
         *,
         summary: SyncSummary,
-        pipeline: _DetailPipeline,
-        visited_pages: set[int],
         known_last_page: int | None,
         consecutive_failures: int,
         progress: SyncProgress | None,
-    ) -> tuple[bool, int | None, int]:
-        visited_pages.add(page)
+    ) -> tuple[list[int] | None, int | None, int]:
         summary.pages_checked += 1
-        succeeded = False
+        ids: list[int] | None = None
         try:
             listing = await self.client.fetch_listing_page(page)
             ids, _ = self._persist_listing(listing, summary)
@@ -672,10 +678,7 @@ class SyncService:
             if consecutive_failures >= MAX_CONSECUTIVE_PAGE_FAILURES:
                 logger.error("stopping replay after %d consecutive listing failures", consecutive_failures)
         else:
-            succeeded = True
             consecutive_failures = 0
-            # The retry backlog handles eligible failures after all replay pages.
-            await pipeline.submit(self.store.without_detail_errors(ids))
             known_last_page = listing.last_page
         if progress is not None:
             progress.on_page_done(
@@ -685,4 +688,4 @@ class SyncService:
                 stable_pages=None,
                 stable_limit=None,
             )
-        return succeeded, known_last_page, consecutive_failures
+        return ids, known_last_page, consecutive_failures
