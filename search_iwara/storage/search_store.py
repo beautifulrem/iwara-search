@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from typing import Any, Final
 
@@ -296,6 +296,10 @@ class SearchStore:
     ) -> bool:
         if not indexed_range_clauses:
             return False
+        # LIMIT bounds the size of a single index range, not the work needed
+        # to intersect multiple ranges. Leave those queries to the baseline plan.
+        if len(indexed_range_clauses) > 1:
+            return True
         range_where = " AND ".join(["m.status = 'active'", *indexed_range_clauses])
         count = int(
             self.conn.execute(
@@ -366,56 +370,29 @@ class SearchStore:
         offset = (page - 1) * page_size
         needed = offset + page_size
         exists_clause, exists_params = self._fts_exists_clause(fts)
+        budget = min(
+            max(needed * FTS_EXISTS_SCAN_MULTIPLIER, FTS_EXISTS_MIN_SCAN),
+            FTS_EXISTS_MAX_SCAN,
+        )
+        # Keep ORDER BY on the query we consume. Project misses as NULL so LIMIT
+        # bounds candidates examined, even when all matches are at the far end.
         sql = f"""
-            WITH w AS MATERIALIZED (
-                SELECT m.id
-                FROM movies m
-                WHERE m.status = 'active'
-                ORDER BY {sort_sql}
-                LIMIT ? OFFSET ?
-            )
-            SELECT w.id
-            FROM w
-            CROSS JOIN movies m ON m.id = w.id
-            WHERE {non_text_where} AND {exists_clause}
+            SELECT CASE WHEN {non_text_where} AND {exists_clause} THEN m.id END
+            FROM movies m
+            WHERE m.status = 'active'
+            ORDER BY {sort_sql}
             LIMIT ?
         """
-
-        with self._read_snapshot():
-            pilot_ids = [
-                int(r[0])
-                for r in self.conn.execute(
-                    sql,
-                    [FTS_EXISTS_PILOT_SCAN, 0, *non_text_params, *exists_params, needed],
-                ).fetchall()
-            ]
-            if len(pilot_ids) == needed:
-                return pilot_ids[offset : offset + page_size]
-            if len(pilot_ids) < FTS_EXISTS_PILOT_MIN_HITS:
-                return None
-
-            total_budget = min(
-                max(needed * FTS_EXISTS_SCAN_MULTIPLIER, FTS_EXISTS_MIN_SCAN),
-                FTS_EXISTS_MAX_SCAN,
-            )
-            remaining_scan = total_budget - FTS_EXISTS_PILOT_SCAN
-            more_ids = [
-                int(r[0])
-                for r in self.conn.execute(
-                    sql,
-                    [
-                        remaining_scan,
-                        FTS_EXISTS_PILOT_SCAN,
-                        *non_text_params,
-                        *exists_params,
-                        needed - len(pilot_ids),
-                    ],
-                ).fetchall()
-            ]
-            matched_ids = pilot_ids + more_ids
-            if len(matched_ids) == needed:
-                return matched_ids[offset : offset + page_size]
-            return None
+        matched: list[int] = []
+        with closing(self.conn.execute(sql, [*non_text_params, *exists_params, budget])) as rows:
+            for scanned, row in enumerate(rows, 1):
+                if row[0] is not None:
+                    matched.append(int(row[0]))
+                    if len(matched) == needed:
+                        return matched[offset:]
+                if scanned == FTS_EXISTS_PILOT_SCAN and len(matched) < FTS_EXISTS_PILOT_MIN_HITS:
+                    return None
+        return None
 
     def _bounded_count(self, where_sql: str, params: list[Any], *, max_results: int) -> tuple[int, bool]:
         if where_sql == "m.status = 'active'" and not params:

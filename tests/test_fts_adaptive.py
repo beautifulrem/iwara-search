@@ -334,34 +334,23 @@ def test_non_trigram_fallback_and_build_where_contract(fts_conn: sqlite3.Connect
 
 
 def test_exists_query_plan_uses_covering_sort_index(fts_conn: sqlite3.Connection) -> None:
-    """Bounded EXISTS CTE must drive from the covering sort index without a temp B-tree."""
+    """Verify the actual page query reads one ordered index window without a temp B-tree."""
 
     store = SearchStore(fts_conn)
     flt = SearchFilters(q="初音 dance", title_mode="any", sort="published_desc")
     fts = store._fts_spec(flt)
     assert fts is not None
-    exists_clause, exists_params = store._fts_exists_clause(fts)
-    eqp = [
-        str(r[3])
-        for r in fts_conn.execute(
-            f"""
-            EXPLAIN QUERY PLAN
-            WITH w AS MATERIALIZED (
-                SELECT m.id
-                FROM movies m
-                WHERE m.status = 'active'
-                ORDER BY {SORT_CLAUSES[flt.sort]}
-                LIMIT 64 OFFSET 0
-            )
-            SELECT w.id
-            FROM w
-            CROSS JOIN movies m ON m.id = w.id
-            WHERE m.status = 'active' AND {exists_clause}
-            LIMIT 36
-            """,
-            exists_params,
-        ).fetchall()
-    ]
+    statements: list[str] = []
+    fts_conn.set_trace_callback(statements.append)
+    try:
+        store._fetch_page_ids_fts_bounded(
+            fts, "m.status = 'active'", [], sort_sql=SORT_CLAUSES[flt.sort], page=2, page_size=36
+        )
+    finally:
+        fts_conn.set_trace_callback(None)
+    [statement] = [sql for sql in statements if "FROM movies m" in sql and "EXISTS" in sql]
+    eqp = [str(r[3]) for r in fts_conn.execute("EXPLAIN QUERY PLAN " + statement)]
+    assert not any("MATERIALIZE" in line for line in eqp), f"Unexpected buffering: {eqp}"
     assert any("idx_movies_published" in line for line in eqp), f"Unexpected plan: {eqp}"
     assert not any("TEMP B-TREE" in line for line in eqp), f"Unexpected temp B-tree: {eqp}"
 
@@ -515,7 +504,10 @@ def test_bounded_exists_stage2_success_and_fallback(tmp_path: Path) -> None:
         page_size=36,
     )
     assert med_ids is not None
-    assert len(med_ids) == 36
+    where_sql, params = store.build_where(flt_med)
+    assert med_ids == store._fetch_page_ids(
+        where_sql, params, sort_sql=SORT_CLAUSES[flt_med.sort], page=1, page_size=36
+    )
     _assert_parity(store, flt_med, page=1, page_size=36, max_results=10_000)
 
     # Stage-2 continuation runs out of budget and falls back to IN.
@@ -563,6 +555,20 @@ def test_selective_structured_range_filter_bypasses_fts_driver(
     _, _, _, broad_clauses, broad_params = store._build_non_text_where(flt_broad)
     assert store._has_selective_range_filter(broad_clauses, broad_params) is False
     _assert_parity(store, flt_broad, page=1, page_size=36, max_results=10_000)
+
+
+@pytest.mark.parametrize("q", ["rare_no_hit", "dance"])
+def test_combined_ranges_skip_the_intersection_probe(skewed_2k_conn: sqlite3.Connection, q: str) -> None:
+    store = SearchStore(skewed_2k_conn)
+    filters = SearchFilters(q=q, published_from="2020-01-01", min_views=4000)
+    statements: list[str] = []
+    skewed_2k_conn.set_trace_callback(statements.append)
+    try:
+        _assert_parity(store, filters, page=1, page_size=36)
+    finally:
+        skewed_2k_conn.set_trace_callback(None)
+    # Two individually broad indexes may intersect only at the end of a long scan.
+    assert not any("FROM movies m" in sql and "LIMIT 2000)" in sql for sql in statements)
 
 
 def test_mixed_any_count_consistent_during_concurrent_index_refresh(tmp_path: Path) -> None:
