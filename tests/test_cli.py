@@ -229,6 +229,96 @@ def test_sync_latest_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     assert "new=3" in output
 
 
+def test_sync_latest_no_migrate_protects_old_missing_and_newer_schemas(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class NeverCalledClient(FakeClient):
+        async def fetch_listing_page(self, page: int) -> ListingPage:
+            raise AssertionError("network must not be called when schema check fails")
+
+    # 1. Old-schema DB: --no-migrate fails without touching the DB file
+    old_db = tmp_path / "old.sqlite3"
+    code, _ = invoke("db", "migrate", "--db-path", str(old_db))
+    assert code == 0
+    conn = sqlite3.connect(old_db)
+    try:
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION - 1}")
+        conn.commit()
+    finally:
+        conn.close()
+    old_sha = hashlib.sha256(old_db.read_bytes()).hexdigest()
+
+    install_client(monkeypatch, NeverCalledClient([]))
+    result = runner.invoke(cli.app, ["sync", "latest", "--no-migrate", "--db-path", str(old_db)])
+    assert result.exit_code == cli.EXIT_FAILURES
+    assert "--no-migrate" in result.stderr
+    assert "db migrate" in result.stderr
+    assert hashlib.sha256(old_db.read_bytes()).hexdigest() == old_sha
+    check_conn = sqlite3.connect(old_db)
+    try:
+        assert check_conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION - 1
+    finally:
+        check_conn.close()
+
+    # 2. Schema check runs under sync_lock: locked old DB exits EXIT_LOCKED (75)
+    with sync_lock(old_db):
+        locked_code, _ = invoke("sync", "latest", "--no-migrate", "--db-path", str(old_db))
+    assert locked_code == cli.EXIT_LOCKED
+
+    # 3. Missing DB: --no-migrate fails without creating the file
+    missing_db = tmp_path / "missing.sqlite3"
+    missing_res = runner.invoke(cli.app, ["sync", "latest", "--no-migrate", "--db-path", str(missing_db)])
+    assert missing_res.exit_code == cli.EXIT_FAILURES
+    assert not missing_db.exists()
+
+    # 4. Corrupt/unreadable DB: --no-migrate fails cleanly
+    corrupt_db = tmp_path / "corrupt.sqlite3"
+    corrupt_db.write_bytes(b"not a sqlite database")
+    corrupt_res = runner.invoke(cli.app, ["sync", "latest", "--no-migrate", "--db-path", str(corrupt_db)])
+    assert corrupt_res.exit_code == cli.EXIT_FAILURES
+    assert "cannot inspect database schema" in corrupt_res.stderr
+    assert "Traceback" not in corrupt_res.stderr
+
+    # 5. Newer-schema DB: --no-migrate and normal sync both exit cleanly with rollback guidance
+    future_db = tmp_path / "future.sqlite3"
+    code, _ = invoke("db", "migrate", "--db-path", str(future_db))
+    assert code == 0
+    conn = sqlite3.connect(future_db)
+    try:
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
+        conn.commit()
+    finally:
+        conn.close()
+    future_sha = hashlib.sha256(future_db.read_bytes()).hexdigest()
+    for extra_args in (["--no-migrate"], []):
+        future_res = runner.invoke(cli.app, ["sync", "latest", *extra_args, "--db-path", str(future_db)])
+        assert future_res.exit_code == cli.EXIT_FAILURES
+        assert "restore a backup" in future_res.stderr
+        assert "Traceback" not in future_res.stderr
+        assert hashlib.sha256(future_db.read_bytes()).hexdigest() == future_sha
+
+    # 6. Current-schema DB: --no-migrate succeeds normally
+    current_db = tmp_path / "current.sqlite3"
+    code, _ = invoke("db", "migrate", "--db-path", str(current_db))
+    assert code == 0
+    install_client(monkeypatch, FakeClient([2, 1]))
+    code, output = invoke(
+        "sync", "latest", "--no-migrate", "--db-path", str(current_db), "--stable-pages", "1"
+    )
+    assert code == 0, output
+    assert "new=2" in output
+
+    # 7. Normal manual sync (without --no-migrate) still migrates an old-schema DB
+    install_client(monkeypatch, FakeClient([1]))
+    code, output = invoke("sync", "latest", "--db-path", str(old_db), "--stable-pages", "1")
+    assert code == 0, output
+    check_conn = sqlite3.connect(old_db)
+    try:
+        assert check_conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+    finally:
+        check_conn.close()
+
+
 def test_sync_full_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     install_client(monkeypatch, FakeClient([6, 5, 4, 3, 2, 1]))
     code, output = invoke("sync", "full", "--db-path", str(tmp_path / "db.sqlite3"), "--max-pages", "1")

@@ -8,7 +8,7 @@ set -euo pipefail
 source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 require_app_bin
 
-args=(sync latest --stable-pages "${SEARCH_IWARA_STABLE_PAGES:-3}")
+args=(sync latest --no-migrate --stable-pages "${SEARCH_IWARA_STABLE_PAGES:-3}")
 if [[ -n "${SEARCH_IWARA_MAX_PAGES:-}" ]]; then
   args+=(--max-pages "${SEARCH_IWARA_MAX_PAGES}")
 fi

@@ -107,6 +107,13 @@ RateOption = Annotated[
     ),
 ]
 MaxPagesOption = Annotated[int | None, typer.Option(min=1, help="Stop after this many listing pages.")]
+NoMigrateOption = Annotated[
+    bool,
+    typer.Option(
+        "--no-migrate",
+        help="Refuse to create or migrate the database; require the current schema version.",
+    ),
+]
 
 
 def _settings(**overrides: Any) -> Settings:
@@ -235,7 +242,40 @@ class LogProgress:
 SyncAction = Callable[[SyncService, SyncProgress], Awaitable[SyncSummary]]
 
 
-def _run_sync(mode: SyncMode, settings: Settings, action: SyncAction) -> None:
+def _require_current_schema(db_path: Path) -> None:
+    """Ensure ``db_path`` exists and is already at ``SCHEMA_VERSION`` (read-only)."""
+
+    if not db_path.exists():
+        logger.error(
+            "database %s does not exist and --no-migrate is set; run 'search-iwara db migrate' first",
+            db_path,
+        )
+        raise typer.Exit(EXIT_FAILURES)
+    try:
+        connection = connect(db_path, readonly=True)
+        try:
+            version = current_version(connection)
+        finally:
+            connection.close()
+    except (StorageError, sqlite3.Error) as exc:
+        logger.error("cannot inspect database schema at %s: %s", db_path, exc)
+        raise typer.Exit(EXIT_FAILURES) from exc
+    if version > SCHEMA_VERSION:
+        err = schema_version_error(version)
+        logger.error("%s", err)
+        raise typer.Exit(EXIT_FAILURES) from err
+    if version < SCHEMA_VERSION:
+        logger.error(
+            "database %s is at schema v%d (expected v%d) and --no-migrate is set; "
+            "run 'search-iwara db migrate' after taking a backup",
+            db_path,
+            version,
+            SCHEMA_VERSION,
+        )
+        raise typer.Exit(EXIT_FAILURES)
+
+
+def _run_sync(mode: SyncMode, settings: Settings, action: SyncAction, *, allow_migrate: bool = True) -> None:
     _ensure_disk_headroom(
         settings.db_path.parent,
         target_reserve=SYNC_MIN_FREE_BYTES,
@@ -264,6 +304,8 @@ def _run_sync(mode: SyncMode, settings: Settings, action: SyncAction) -> None:
 
     try:
         with sync_lock(settings.db_path):
+            if not allow_migrate:
+                _require_current_schema(settings.db_path)
             summary = asyncio.run(runner())
     except SyncLockedError as exc:
         logger.warning("%s", exc)
@@ -271,6 +313,9 @@ def _run_sync(mode: SyncMode, settings: Settings, action: SyncAction) -> None:
     except CrawlerConfigError as exc:
         logger.error("%s", exc)
         raise typer.Exit(EXIT_CONFIG) from exc
+    except SchemaVersionError as exc:
+        logger.error("%s", exc)
+        raise typer.Exit(EXIT_FAILURES) from exc
     except SyncAbortedError as exc:
         logger.error("sync aborted: %s — the parser probably needs updating", exc)
         raise typer.Exit(EXIT_DRIFT) from exc
@@ -301,6 +346,7 @@ def sync_latest(
     max_pages: MaxPagesOption = None,
     request_concurrency: ConcurrencyOption = None,
     request_rate: RateOption = None,
+    no_migrate: NoMigrateOption = False,
 ) -> None:
     """Fetch the newest pages until no new movies appear, then refresh stale details."""
 
@@ -311,6 +357,7 @@ def sync_latest(
         lambda service, progress: service.sync_latest(
             stable_page_limit=stable_pages, max_pages=max_pages, progress=progress
         ),
+        allow_migrate=not no_migrate,
     )
 
 
@@ -324,6 +371,7 @@ def sync_full(
     list_prefetch_pages: Annotated[
         int | None, typer.Option(min=1, max=64, help="Listing pages fetched per batch (default 4).")
     ] = None,
+    no_migrate: NoMigrateOption = False,
 ) -> None:
     """Resumable crawl of the whole catalogue."""
 
@@ -339,6 +387,7 @@ def sync_full(
         lambda service, progress: service.sync_full(
             start_page=start_page, max_pages=max_pages, progress=progress
         ),
+        allow_migrate=not no_migrate,
     )
 
 

@@ -107,15 +107,28 @@ def _stub_install_host(
     unit_states: dict[str, str],
     backup_code: int = 0,
     backup_error: BaseException | None = None,
+    write_env_error: BaseException | None = None,
+    write_units_error: BaseException | None = None,
+    daemon_reload_error: BaseException | None = None,
 ) -> list[str]:
     events: list[str] = []
+
+    def fake_write_env(_path: object, _cfg: object) -> None:
+        events.append("write_env_file")
+        if write_env_error is not None:
+            raise write_env_error
+
+    def fake_write_units(_cfg: object, _paths: object) -> None:
+        events.append("write_units")
+        if write_units_error is not None:
+            raise write_units_error
 
     monkeypatch.setattr(system, "ensure_service_account", lambda _cfg: None)
     monkeypatch.setattr(system, "prepare_directories", lambda _cfg: None)
     monkeypatch.setattr(system, "sync_venv", lambda _cfg: None)
     monkeypatch.setattr(system, "check_service_access", lambda _cfg: None)
-    monkeypatch.setattr(system, "write_env_file", lambda _path, _cfg: events.append("write_env_file"))
-    monkeypatch.setattr(system, "write_units", lambda _cfg, _paths: events.append("write_units"))
+    monkeypatch.setattr(system, "write_env_file", fake_write_env)
+    monkeypatch.setattr(system, "write_units", fake_write_units)
     monkeypatch.setattr(system, "apply_nginx", lambda _cfg, _paths: None)
     monkeypatch.setattr(system, "wait_for_health", lambda _cfg, attempts=15: True)
     monkeypatch.setattr(
@@ -126,6 +139,8 @@ def _stub_install_host(
 
     def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         events.append(" ".join(cmd))
+        if cmd == ["systemctl", "daemon-reload"] and daemon_reload_error is not None:
+            raise daemon_reload_error
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     def fake_backup(_cfg: object) -> int:
@@ -328,3 +343,83 @@ def test_apply_install_fresh_install_skips_backup_when_db_missing(
     assert not any(event.startswith("systemctl stop ") for event in events)
     assert "backup_now" not in events
     assert "migrate_database" in events
+
+
+def test_update_deployment_waits_for_deactivating_services_before_backup_and_migration(
+    tmp_path, paths, monkeypatch: pytest.MonkeyPatch
+):  # type: ignore[no-untyped-def]
+    app_dir = tmp_path / "app"
+    app_dir.mkdir()
+    db_file = tmp_path / "oreno3d.sqlite3"
+    db_file.write_bytes(b"sqlite")
+    config = make_config(app_dir=str(app_dir), db_path=str(db_file))
+    events = _stub_install_host(
+        monkeypatch,
+        unit_states={
+            "search-iwara-sync.timer": "inactive",
+            "search-iwara-sync.service": "deactivating",
+            "search-iwara-backup.timer": "inactive",
+            "search-iwara-backup.service": "deactivating",
+            "search-iwara-web.service": "deactivating",
+        },
+    )
+
+    system.update_deployment(config, paths)
+
+    backup_idx = events.index("backup_now")
+    migrate_idx = events.index("migrate_database")
+    assert events.index("systemctl stop search-iwara-sync.service") < backup_idx
+    assert events.index("systemctl stop search-iwara-backup.service") < backup_idx
+    assert backup_idx < events.index("systemctl stop search-iwara-web.service") < migrate_idx
+    assert "systemctl stop search-iwara-sync.timer" not in events
+    assert "systemctl stop search-iwara-backup.timer" not in events
+
+
+@pytest.mark.parametrize(
+    ("error_kwarg", "error", "expected_event"),
+    [
+        ("write_env_error", OSError("env write failed"), "write_env_file"),
+        ("write_units_error", OSError("unit write failed"), "write_units"),
+        (
+            "daemon_reload_error",
+            subprocess.CalledProcessError(1, ["systemctl", "daemon-reload"]),
+            "systemctl daemon-reload",
+        ),
+    ],
+)
+def test_update_deployment_recovers_only_active_timers_on_pre_migration_setup_failure(
+    tmp_path,
+    paths,
+    monkeypatch: pytest.MonkeyPatch,
+    error_kwarg: str,
+    error: BaseException,
+    expected_event: str,
+):  # type: ignore[no-untyped-def]
+    app_dir = tmp_path / "app"
+    app_dir.mkdir()
+    db_file = tmp_path / "oreno3d.sqlite3"
+    db_file.write_bytes(b"sqlite")
+    config = make_config(app_dir=str(app_dir), db_path=str(db_file))
+    events = _stub_install_host(
+        monkeypatch,
+        unit_states={
+            "search-iwara-sync.timer": "active",
+            "search-iwara-sync.service": "inactive",
+            "search-iwara-backup.timer": "inactive",
+            "search-iwara-backup.service": "inactive",
+            "search-iwara-web.service": "active",
+        },
+        **{error_kwarg: error},
+    )
+
+    with pytest.raises(type(error)):
+        system.update_deployment(config, paths)
+
+    fail_idx = events.index(expected_event)
+    assert events.index("backup_now") < fail_idx
+    assert events.index("systemctl start search-iwara-sync.timer") > fail_idx
+    assert "systemctl start search-iwara-backup.timer" not in events
+    assert "systemctl stop search-iwara-web.service" not in events
+    assert "systemctl restart search-iwara-web.service" not in events
+    assert "systemctl start search-iwara-web.service" not in events
+    assert "migrate_database" not in events

@@ -271,3 +271,55 @@ def test_release_script_prepare_and_notes(tmp_path: Path):
 
     with pytest.raises(rel.ReleaseError, match="already contains"):
         rel.prepare_release(tmp_path, raw_version="0.3.0", release_date="2026-11-25", run_lock=False)
+
+
+def test_run_sync_latest_script_refuses_to_migrate_old_schema_offline(tmp_path: Path):
+    import hashlib
+    import os
+    import sqlite3
+    import sys
+
+    from search_iwara.storage import SCHEMA_VERSION, connect, migrate
+
+    db_file = tmp_path / "oreno3d.sqlite3"
+    conn = connect(db_file)
+    try:
+        migrate(conn)
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION - 1}")
+        conn.commit()
+    finally:
+        conn.close()
+    before_sha256 = hashlib.sha256(db_file.read_bytes()).hexdigest()
+
+    fake_app_dir = tmp_path / "app"
+    fake_venv_bin = fake_app_dir / ".venv" / "bin"
+    fake_venv_bin.mkdir(parents=True)
+    wrapper = fake_venv_bin / "search-iwara"
+    wrapper.write_text(
+        f'#!/bin/sh\nexec "{sys.executable}" -m search_iwara "$@"\n',
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+
+    env = {
+        **os.environ,
+        "APP_DIR": str(fake_app_dir),
+        "PYTHONPATH": str(REPO_ROOT),
+        "SEARCH_IWARA_DB": str(db_file),
+        "SEARCH_IWARA_STABLE_PAGES": "1",
+    }
+    res = subprocess.run(
+        ["bash", str(DEPLOY_DIR / "run-sync-latest.sh")],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert "--no-migrate" in res.stderr
+    assert hashlib.sha256(db_file.read_bytes()).hexdigest() == before_sha256
+    verify = sqlite3.connect(db_file)
+    try:
+        assert verify.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION - 1
+    finally:
+        verify.close()

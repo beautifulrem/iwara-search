@@ -38,6 +38,7 @@ from .render import (
 )
 
 _ACTIVE_STATES: Final = frozenset({"active", "activating", "reloading"})
+_STOPPABLE_SERVICE_STATES: Final = frozenset({"active", "activating", "reloading", "deactivating"})
 
 # uv-managed Python and cache live outside /root so the unprivileged service account can
 # execute the venv interpreter (the venv symlinks into this directory).
@@ -311,7 +312,7 @@ def apply_install(config: DeployConfig, paths: Paths, *, skip_backup: bool = Fal
                 shell.run(["systemctl", "stop", timer])
                 stopped_timers.append(timer)
             service_active, _ = shell.systemctl_state(service)
-            if service_active in _ACTIVE_STATES:
+            if service_active in _STOPPABLE_SERVICE_STATES:
                 shell.run(["systemctl", "stop", service])
         if not skip_backup and Path(config.db_path).exists():
             print("Taking pre-upgrade database backup...")
@@ -321,6 +322,9 @@ def apply_install(config: DeployConfig, paths: Paths, *, skip_backup: bool = Fal
                     f"pre-upgrade backup failed (exit {code}); aborting before migration "
                     "(pass --skip-backup to bypass)"
                 )
+        write_env_file(paths.env_file, config)
+        write_units(config, paths)
+        shell.run(["systemctl", "daemon-reload"])
     except BaseException:
         for timer in stopped_timers:
             try:
@@ -328,11 +332,8 @@ def apply_install(config: DeployConfig, paths: Paths, *, skip_backup: bool = Fal
             except (subprocess.CalledProcessError, OSError):
                 print(f"warning: failed to restore {timer} after pre-upgrade failure")
         raise
-    write_env_file(paths.env_file, config)
-    write_units(config, paths)
-    shell.run(["systemctl", "daemon-reload"])
     web_active, _ = shell.systemctl_state(WEB_UNIT)
-    if web_active in _ACTIVE_STATES:
+    if web_active in _STOPPABLE_SERVICE_STATES:
         shell.run(["systemctl", "stop", WEB_UNIT])
     migrate_database(config)
     shell.run(["systemctl", "enable", WEB_UNIT, *TIMER_UNITS])
