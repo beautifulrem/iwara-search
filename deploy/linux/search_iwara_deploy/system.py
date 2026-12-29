@@ -26,6 +26,7 @@ from .config import (
 )
 from .render import (
     BACKUP_SERVICE,
+    BACKUP_TIMER,
     SYNC_SERVICE,
     SYNC_TIMER,
     TIMER_UNITS,
@@ -35,6 +36,8 @@ from .render import (
     render_units,
     upstream_host,
 )
+
+_ACTIVE_STATES: Final = frozenset({"active", "activating", "reloading"})
 
 # uv-managed Python and cache live outside /root so the unprivileged service account can
 # execute the venv interpreter (the venv symlinks into this directory).
@@ -300,21 +303,37 @@ def apply_install(config: DeployConfig, paths: Paths, *, skip_backup: bool = Fal
     prepare_directories(config)
     sync_venv(config)
     check_service_access(config)
+    stopped_timers: list[str] = []
+    try:
+        for timer, service in ((SYNC_TIMER, SYNC_SERVICE), (BACKUP_TIMER, BACKUP_SERVICE)):
+            timer_active, _ = shell.systemctl_state(timer)
+            if timer_active in _ACTIVE_STATES:
+                shell.run(["systemctl", "stop", timer])
+                stopped_timers.append(timer)
+            service_active, _ = shell.systemctl_state(service)
+            if service_active in _ACTIVE_STATES:
+                shell.run(["systemctl", "stop", service])
+        if not skip_backup and Path(config.db_path).exists():
+            print("Taking pre-upgrade database backup...")
+            code = backup_now(config)
+            if code != 0:
+                raise DeployError(
+                    f"pre-upgrade backup failed (exit {code}); aborting before migration "
+                    "(pass --skip-backup to bypass)"
+                )
+    except BaseException:
+        for timer in stopped_timers:
+            try:
+                shell.run(["systemctl", "start", timer])
+            except (subprocess.CalledProcessError, OSError):
+                print(f"warning: failed to restore {timer} after pre-upgrade failure")
+        raise
     write_env_file(paths.env_file, config)
     write_units(config, paths)
     shell.run(["systemctl", "daemon-reload"])
-    for unit in (SYNC_TIMER, SYNC_SERVICE, WEB_UNIT):
-        active, _ = shell.systemctl_state(unit)
-        if active in {"active", "activating", "reloading"}:
-            shell.run(["systemctl", "stop", unit])
-    if not skip_backup and Path(config.db_path).exists():
-        print("Taking pre-upgrade database backup...")
-        code = backup_now(config)
-        if code != 0:
-            raise DeployError(
-                f"pre-upgrade backup failed (exit {code}); aborting before migration "
-                "(pass --skip-backup to bypass)"
-            )
+    web_active, _ = shell.systemctl_state(WEB_UNIT)
+    if web_active in _ACTIVE_STATES:
+        shell.run(["systemctl", "stop", WEB_UNIT])
     migrate_database(config)
     shell.run(["systemctl", "enable", WEB_UNIT, *TIMER_UNITS])
     shell.run(["systemctl", "restart", WEB_UNIT])
@@ -327,7 +346,7 @@ def apply_install(config: DeployConfig, paths: Paths, *, skip_backup: bool = Fal
 
 
 def update_deployment(config: DeployConfig, paths: Paths, *, skip_backup: bool = False) -> None:
-    """git pull --ff-only -> uv sync -> stop units -> backup -> migrate -> re-render units -> restart."""
+    """git pull -> uv sync -> quiesce timers/jobs -> backup -> re-render -> stop web -> migrate -> restart."""
     app_dir = Path(config.app_dir)
     if (app_dir / ".git").exists():
         owner = pwd.getpwuid(app_dir.stat().st_uid)

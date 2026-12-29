@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import sqlite3
 from pathlib import Path
 from types import TracebackType
@@ -60,6 +61,96 @@ def test_db_migrate_and_refresh(tmp_path: Path) -> None:
     assert "0 migration(s)" in output
     code, _ = invoke("db", "refresh", "--db-path", str(db))
     assert code == 0
+
+
+def test_db_migrate_schema_mismatch_exits_cleanly_without_modifying_db(tmp_path: Path) -> None:
+    db = tmp_path / "db.sqlite3"
+    code, _ = invoke("db", "migrate", "--db-path", str(db))
+    assert code == 0
+
+    future = SCHEMA_VERSION + 1
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute(f"PRAGMA user_version = {future}")
+        conn.commit()
+    finally:
+        conn.close()
+
+    before_sha256 = hashlib.sha256(db.read_bytes()).hexdigest()
+    result = runner.invoke(cli.app, ["db", "migrate", "--db-path", str(db)])
+
+    assert result.exit_code == cli.EXIT_FAILURES
+    assert result.stdout == ""
+    assert "Traceback" not in result.stderr
+    assert "SchemaVersionError" not in result.stderr
+    assert f"v{future}" in result.stderr
+    assert f"v{SCHEMA_VERSION}" in result.stderr
+    assert "upgrade search-iwara" in result.stderr
+    assert result.stderr.count("restore a backup") == 1
+    assert hashlib.sha256(db.read_bytes()).hexdigest() == before_sha256
+
+
+def test_db_migrate_schema_mismatch_caught_after_lock_acquisition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "db.sqlite3"
+    code, _ = invoke("db", "migrate", "--db-path", str(db))
+    assert code == 0
+
+    future = SCHEMA_VERSION + 1
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute(f"PRAGMA user_version = {future}")
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Simulate DB appearing below target schema during the read-only peek, then newer under the lock
+    monkeypatch.setattr(cli, "_peek_schema_version", lambda _path: SCHEMA_VERSION - 1)
+    result = runner.invoke(cli.app, ["db", "migrate", "--db-path", str(db)])
+    assert result.exit_code == cli.EXIT_FAILURES
+    assert "Traceback" not in result.stderr
+    assert f"v{future}" in result.stderr
+    assert "restore a backup" in result.stderr
+
+
+def test_db_migrate_busy_db_at_and_below_target_schema(tmp_path: Path) -> None:
+    # 1. Busy DB already at target schema succeeds without contending on sync_lock (web ExecStartPre)
+    current_db = tmp_path / "current.sqlite3"
+    code, _ = invoke("db", "migrate", "--db-path", str(current_db))
+    assert code == 0
+    with sync_lock(current_db):
+        code, output = invoke("db", "migrate", "--db-path", str(current_db))
+    assert code == 0
+    assert "0 migration(s)" in output
+
+    # 2. Busy DB below target schema exits with EXIT_LOCKED (75) and migrates once released
+    older_db = tmp_path / "older.sqlite3"
+    code, _ = invoke("db", "migrate", "--db-path", str(older_db))
+    assert code == 0
+    conn = sqlite3.connect(older_db)
+    try:
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION - 1}")
+        conn.commit()
+    finally:
+        conn.close()
+
+    with sync_lock(older_db):
+        locked_code, locked_out = invoke("db", "migrate", "--db-path", str(older_db))
+    assert locked_code == cli.EXIT_LOCKED
+    assert "another sync is running" in locked_out
+
+    code, output = invoke("db", "migrate", "--db-path", str(older_db))
+    assert code == 0
+    assert "1 migration(s)" in output
+
+    # 3. Missing (brand-new) DB also requires the write lock before creating and migrating
+    fresh_db = tmp_path / "fresh.sqlite3"
+    with sync_lock(fresh_db):
+        fresh_locked_code, fresh_locked_out = invoke("db", "migrate", "--db-path", str(fresh_db))
+    assert fresh_locked_code == cli.EXIT_LOCKED
+    assert "another sync is running" in fresh_locked_out
+    assert not fresh_db.exists()
 
 
 def test_db_backup_rotates(tmp_path: Path) -> None:
@@ -257,11 +348,8 @@ def test_db_suppress_unsuppress_and_reindex(tmp_path: Path) -> None:
     assert "verified=True" in out
 
     # All write-mutating db commands exit cleanly with EXIT_LOCKED (75) when sync_lock is held
-    from search_iwara.services import sync_lock
-
     with sync_lock(db_file):
         for subcmd in (
-            ["db", "migrate", "--db-path", str(db_file)],
             ["db", "refresh", "--db-path", str(db_file)],
             ["db", "reindex", "--db-path", str(db_file)],
             ["db", "suppress", "105", "--db-path", str(db_file)],
@@ -270,8 +358,3 @@ def test_db_suppress_unsuppress_and_reindex(tmp_path: Path) -> None:
             locked_code, locked_out = invoke(*subcmd)
             assert locked_code == cli.EXIT_LOCKED, subcmd
             assert "another sync is running" in locked_out, subcmd
-
-    # After lock release, db migrate remains idempotent
-    code, out = invoke("db", "migrate", "--db-path", str(db_file))
-    assert code == 0
-    assert "0 migration(s)" in out

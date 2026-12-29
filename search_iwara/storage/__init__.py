@@ -2,7 +2,7 @@
 
 from .connection import ReadOnlyPool, StorageError, connect
 from .crawl_store import CrawlStore
-from .migrations import SCHEMA_VERSION, migrate
+from .migrations import SCHEMA_VERSION, SchemaVersionError, migrate
 from .ranking_store import RankingStore
 from .search_store import SearchStore
 
@@ -11,6 +11,7 @@ __all__ = [
     "CrawlStore",
     "RankingStore",
     "ReadOnlyPool",
+    "SchemaVersionError",
     "SearchStore",
     "StorageError",
     "connect",

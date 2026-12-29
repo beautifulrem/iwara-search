@@ -52,8 +52,8 @@ from .services import (
     SyncSummary,
     sync_lock,
 )
-from .storage import SCHEMA_VERSION, CrawlStore, connect, migrate
-from .storage.migrations import current_version
+from .storage import SCHEMA_VERSION, CrawlStore, SchemaVersionError, StorageError, connect, migrate
+from .storage.migrations import current_version, schema_version_error
 
 EXIT_FAILURES = 1
 EXIT_DRIFT = 2
@@ -356,11 +356,35 @@ def _cli_write_lock(db_path: Path) -> Iterator[None]:
         raise typer.Exit(EXIT_LOCKED) from exc
 
 
+def _peek_schema_version(db_path: Path) -> int | None:
+    """Read ``PRAGMA user_version`` without acquiring the write lock or modifying the file."""
+
+    if not db_path.exists():
+        return None
+    try:
+        connection = connect(db_path, readonly=True)
+    except StorageError:
+        return None
+    try:
+        return current_version(connection)
+    finally:
+        connection.close()
+
+
 @db_app.command("migrate")
 def db_migrate(db_path: DbPathOption = None) -> None:
     """Create the database or upgrade its schema (idempotent)."""
 
     settings = _settings(db_path=db_path)
+    existing_version = _peek_schema_version(settings.db_path)
+    if existing_version is not None:
+        if existing_version > SCHEMA_VERSION:
+            exc = schema_version_error(existing_version)
+            logger.error("%s", exc)
+            raise typer.Exit(EXIT_FAILURES) from exc
+        if existing_version == SCHEMA_VERSION:
+            typer.echo(f"schema v{SCHEMA_VERSION} (0 migration(s) applied) at {settings.db_path}")
+            return
     with _cli_write_lock(settings.db_path):
         pre_size = settings.db_path.stat().st_size if settings.db_path.exists() else 0
         connection = connect(settings.db_path)
@@ -377,6 +401,9 @@ def db_migrate(db_path: DbPathOption = None) -> None:
                         connection.execute("VACUUM")
                 with contextlib.suppress(sqlite3.Error):
                     connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except SchemaVersionError as exc:
+            logger.error("%s", exc)
+            raise typer.Exit(EXIT_FAILURES) from exc
         finally:
             connection.close()
     typer.echo(f"schema v{SCHEMA_VERSION} ({applied} migration(s) applied) at {settings.db_path}")

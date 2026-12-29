@@ -27,6 +27,11 @@ from .sql import (
 
 logger = logging.getLogger(__name__)
 
+
+class SchemaVersionError(RuntimeError):
+    """Raised when a database schema version is newer than this build supports."""
+
+
 Migration = Callable[[sqlite3.Connection], None]
 
 ACTIVE_MOVIES_TRIGGERS: tuple[str, ...] = (
@@ -347,19 +352,33 @@ def current_version(conn: sqlite3.Connection) -> int:
     return int(conn.execute("PRAGMA user_version").fetchone()[0])
 
 
+def schema_version_error(version: int) -> SchemaVersionError:
+    """Build the user-facing error for a database schema newer than this release."""
+
+    return SchemaVersionError(
+        f"database schema v{version} is newer than this build (v{SCHEMA_VERSION}); "
+        f"upgrade search-iwara to a build supporting schema v{version}, "
+        f"or restore a backup taken on schema v{SCHEMA_VERSION} if intentionally rolling back"
+    )
+
+
 def migrate(conn: sqlite3.Connection) -> int:
     """Apply pending migrations; returns the number applied. Safe to call repeatedly."""
 
     version = current_version(conn)
     if version > SCHEMA_VERSION:
-        raise RuntimeError(
-            f"database schema v{version} is newer than this build (v{SCHEMA_VERSION}); upgrade search-iwara"
-        )
+        raise schema_version_error(version)
     applied = 0
     for number, migration in enumerate(MIGRATIONS[version:], start=version + 1):
-        logger.info("applying schema migration v%d (%s)", number, migration.__name__)
         conn.execute("BEGIN IMMEDIATE")
         try:
+            live_version = current_version(conn)
+            if live_version > SCHEMA_VERSION:
+                raise schema_version_error(live_version)
+            if live_version >= number:
+                conn.execute("ROLLBACK")
+                continue
+            logger.info("applying schema migration v%d (%s)", number, migration.__name__)
             migration(conn)
             conn.execute(f"PRAGMA user_version = {number}")
         except BaseException:

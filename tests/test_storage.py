@@ -7,7 +7,15 @@ from pathlib import Path
 import pytest
 
 from search_iwara.models import MovieListItem, SearchFilters
-from search_iwara.storage import SCHEMA_VERSION, CrawlStore, RankingStore, SearchStore, connect, migrate
+from search_iwara.storage import (
+    SCHEMA_VERSION,
+    CrawlStore,
+    RankingStore,
+    SchemaVersionError,
+    SearchStore,
+    connect,
+    migrate,
+)
 from tests.factories import make_detail, seed
 
 BOOLEAN_FIXTURE = (
@@ -294,6 +302,71 @@ def test_migrate_is_idempotent(db_path: Path):
     with pytest.raises(RuntimeError, match="newer"):
         migrate(connection)
     connection.close()
+
+
+def test_migrate_rejects_newer_schema_with_rollback_guidance(db_path: Path) -> None:
+    connection = connect(db_path)
+    try:
+        assert migrate(connection) == SCHEMA_VERSION
+        future = SCHEMA_VERSION + 1
+        connection.execute(f"PRAGMA user_version = {future}")
+        with pytest.raises(SchemaVersionError) as exc_info:
+            migrate(connection)
+        assert isinstance(exc_info.value, RuntimeError)
+        message = str(exc_info.value)
+        assert f"v{future}" in message
+        assert f"v{SCHEMA_VERSION}" in message
+        assert "upgrade search-iwara" in message
+        assert "restore a backup" in message
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == future
+    finally:
+        connection.close()
+
+
+def test_migrate_rechecks_user_version_inside_transaction(
+    db_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from search_iwara.storage import migrations as migrations_mod
+
+    conn1 = connect(db_path)
+    conn2 = connect(db_path)
+    try:
+        real_current_version = migrations_mod.current_version
+        calls = 0
+
+        def race_on_first_read(conn: sqlite3.Connection) -> int:
+            nonlocal calls
+            version = real_current_version(conn)
+            calls += 1
+            if calls == 1 and conn is conn1:
+                # Simulate another process migrating the database to SCHEMA_VERSION before BEGIN IMMEDIATE
+                assert migrate(conn2) == SCHEMA_VERSION
+            return version
+
+        monkeypatch.setattr(migrations_mod, "current_version", race_on_first_read)
+        assert migrate(conn1) == 0
+        assert real_current_version(conn1) == SCHEMA_VERSION
+
+        # Also cover racing against a newer schema version written before BEGIN IMMEDIATE
+        future = SCHEMA_VERSION + 1
+        conn2.execute(f"PRAGMA user_version = {SCHEMA_VERSION - 1}")
+        future_calls = 0
+
+        def race_to_future(conn: sqlite3.Connection) -> int:
+            nonlocal future_calls
+            version = real_current_version(conn)
+            future_calls += 1
+            if future_calls == 1 and conn is conn1:
+                conn2.execute(f"PRAGMA user_version = {future}")
+            return version
+
+        monkeypatch.setattr(migrations_mod, "current_version", race_to_future)
+        with pytest.raises(SchemaVersionError):
+            migrate(conn1)
+        assert real_current_version(conn1) == future
+    finally:
+        conn1.close()
+        conn2.close()
 
 
 def test_migrates_legacy_database_and_sanitises_urls(tmp_path: Path):

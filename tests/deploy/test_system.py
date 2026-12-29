@@ -106,6 +106,7 @@ def _stub_install_host(
     *,
     unit_states: dict[str, str],
     backup_code: int = 0,
+    backup_error: BaseException | None = None,
 ) -> list[str]:
     events: list[str] = []
 
@@ -113,8 +114,8 @@ def _stub_install_host(
     monkeypatch.setattr(system, "prepare_directories", lambda _cfg: None)
     monkeypatch.setattr(system, "sync_venv", lambda _cfg: None)
     monkeypatch.setattr(system, "check_service_access", lambda _cfg: None)
-    monkeypatch.setattr(system, "write_env_file", lambda _path, _cfg: None)
-    monkeypatch.setattr(system, "write_units", lambda _cfg, _paths: None)
+    monkeypatch.setattr(system, "write_env_file", lambda _path, _cfg: events.append("write_env_file"))
+    monkeypatch.setattr(system, "write_units", lambda _cfg, _paths: events.append("write_units"))
     monkeypatch.setattr(system, "apply_nginx", lambda _cfg, _paths: None)
     monkeypatch.setattr(system, "wait_for_health", lambda _cfg, attempts=15: True)
     monkeypatch.setattr(
@@ -129,6 +130,8 @@ def _stub_install_host(
 
     def fake_backup(_cfg: object) -> int:
         events.append("backup_now")
+        if backup_error is not None:
+            raise backup_error
         return backup_code
 
     def fake_migrate(_cfg: object) -> None:
@@ -140,7 +143,7 @@ def _stub_install_host(
     return events
 
 
-def test_update_deployment_stops_sync_units_and_backs_up_before_migrate(
+def test_update_deployment_serializes_backup_and_keeps_web_serving_during_snapshot(
     tmp_path, paths, monkeypatch: pytest.MonkeyPatch
 ):  # type: ignore[no-untyped-def]
     app_dir = tmp_path / "app"
@@ -153,24 +156,33 @@ def test_update_deployment_stops_sync_units_and_backs_up_before_migrate(
         unit_states={
             "search-iwara-sync.timer": "active",
             "search-iwara-sync.service": "activating",
+            "search-iwara-backup.timer": "active",
+            "search-iwara-backup.service": "active",
             "search-iwara-web.service": "active",
         },
     )
 
     system.update_deployment(config, paths)
 
-    stop_timer = events.index("systemctl stop search-iwara-sync.timer")
-    stop_sync = events.index("systemctl stop search-iwara-sync.service")
-    stop_web = events.index("systemctl stop search-iwara-web.service")
+    stop_sync_timer = events.index("systemctl stop search-iwara-sync.timer")
+    stop_sync_service = events.index("systemctl stop search-iwara-sync.service")
+    stop_backup_timer = events.index("systemctl stop search-iwara-backup.timer")
+    stop_backup_service = events.index("systemctl stop search-iwara-backup.service")
     backup_idx = events.index("backup_now")
+    write_env_idx = events.index("write_env_file")
+    write_units_idx = events.index("write_units")
+    daemon_reload_idx = events.index("systemctl daemon-reload")
+    stop_web = events.index("systemctl stop search-iwara-web.service")
     migrate_idx = events.index("migrate_database")
     restart_web = events.index("systemctl restart search-iwara-web.service")
 
-    assert stop_timer < stop_sync < backup_idx < migrate_idx < restart_web
-    assert stop_web < backup_idx
+    assert stop_sync_timer < stop_sync_service < backup_idx
+    assert stop_backup_timer < stop_backup_service < backup_idx
+    assert backup_idx < write_env_idx < write_units_idx < daemon_reload_idx < stop_web < migrate_idx
+    assert migrate_idx < restart_web
 
 
-def test_update_deployment_aborts_before_migrate_when_backup_fails(
+def test_update_deployment_aborts_on_nonzero_backup_and_restores_active_timers(
     tmp_path, paths, monkeypatch: pytest.MonkeyPatch
 ):  # type: ignore[no-untyped-def]
     app_dir = tmp_path / "app"
@@ -183,6 +195,8 @@ def test_update_deployment_aborts_before_migrate_when_backup_fails(
         unit_states={
             "search-iwara-sync.timer": "active",
             "search-iwara-sync.service": "inactive",
+            "search-iwara-backup.timer": "active",
+            "search-iwara-backup.service": "active",
             "search-iwara-web.service": "active",
         },
         backup_code=1,
@@ -191,10 +205,99 @@ def test_update_deployment_aborts_before_migrate_when_backup_fails(
     with pytest.raises(system.DeployError, match="pre-upgrade backup failed"):
         system.update_deployment(config, paths)
 
-    assert "systemctl stop search-iwara-sync.timer" in events
-    assert "systemctl stop search-iwara-web.service" in events
-    assert "backup_now" in events
+    backup_idx = events.index("backup_now")
+    assert events.index("systemctl stop search-iwara-sync.timer") < backup_idx
+    assert events.index("systemctl stop search-iwara-backup.timer") < backup_idx
+    assert events.index("systemctl stop search-iwara-backup.service") < backup_idx
+    assert events.index("systemctl start search-iwara-sync.timer") > backup_idx
+    assert events.index("systemctl start search-iwara-backup.timer") > backup_idx
+    assert "systemctl stop search-iwara-web.service" not in events
+    assert "systemctl restart search-iwara-web.service" not in events
+    assert "systemctl start search-iwara-web.service" not in events
+    assert "write_env_file" not in events
+    assert "write_units" not in events
+    assert "systemctl daemon-reload" not in events
     assert "migrate_database" not in events
+
+
+def test_update_deployment_aborts_on_backup_exception_and_restores_active_timers(
+    tmp_path, paths, monkeypatch: pytest.MonkeyPatch
+):  # type: ignore[no-untyped-def]
+    app_dir = tmp_path / "app"
+    app_dir.mkdir()
+    db_file = tmp_path / "oreno3d.sqlite3"
+    db_file.write_bytes(b"sqlite")
+    config = make_config(app_dir=str(app_dir), db_path=str(db_file))
+    events = _stub_install_host(
+        monkeypatch,
+        unit_states={
+            "search-iwara-sync.timer": "active",
+            "search-iwara-backup.timer": "active",
+            "search-iwara-web.service": "active",
+        },
+        backup_error=OSError("disk I/O failure"),
+    )
+
+    with pytest.raises(OSError, match="disk I/O failure"):
+        system.update_deployment(config, paths)
+
+    backup_idx = events.index("backup_now")
+    assert events.index("systemctl start search-iwara-sync.timer") > backup_idx
+    assert events.index("systemctl start search-iwara-backup.timer") > backup_idx
+    assert "systemctl stop search-iwara-web.service" not in events
+    assert "systemctl restart search-iwara-web.service" not in events
+    assert "write_env_file" not in events
+    assert "write_units" not in events
+    assert "systemctl daemon-reload" not in events
+    assert "migrate_database" not in events
+
+
+def test_update_deployment_backup_failure_preserves_intentionally_inactive_timers(
+    tmp_path, paths, monkeypatch: pytest.MonkeyPatch
+):  # type: ignore[no-untyped-def]
+    app_dir = tmp_path / "app"
+    app_dir.mkdir()
+    db_file = tmp_path / "oreno3d.sqlite3"
+    db_file.write_bytes(b"sqlite")
+    config = make_config(app_dir=str(app_dir), db_path=str(db_file))
+    events = _stub_install_host(
+        monkeypatch,
+        unit_states={
+            "search-iwara-sync.timer": "inactive",
+            "search-iwara-sync.service": "inactive",
+            "search-iwara-backup.timer": "inactive",
+            "search-iwara-backup.service": "active",
+            "search-iwara-web.service": "active",
+        },
+        backup_code=1,
+    )
+
+    with pytest.raises(system.DeployError, match="pre-upgrade backup failed"):
+        system.update_deployment(config, paths)
+
+    assert "systemctl stop search-iwara-backup.service" in events
+    assert "systemctl stop search-iwara-sync.timer" not in events
+    assert "systemctl stop search-iwara-backup.timer" not in events
+    assert "systemctl start search-iwara-sync.timer" not in events
+    assert "systemctl start search-iwara-backup.timer" not in events
+    assert "systemctl stop search-iwara-web.service" not in events
+    assert "migrate_database" not in events
+
+    # Mixed case: only the previously active timer is restored
+    mixed_events = _stub_install_host(
+        monkeypatch,
+        unit_states={
+            "search-iwara-sync.timer": "active",
+            "search-iwara-backup.timer": "inactive",
+            "search-iwara-web.service": "active",
+        },
+        backup_code=1,
+    )
+    with pytest.raises(system.DeployError, match="pre-upgrade backup failed"):
+        system.update_deployment(config, paths)
+
+    assert "systemctl start search-iwara-sync.timer" in mixed_events
+    assert "systemctl start search-iwara-backup.timer" not in mixed_events
 
 
 def test_update_deployment_skip_backup_bypasses_backup(tmp_path, paths, monkeypatch: pytest.MonkeyPatch):  # type: ignore[no-untyped-def]
