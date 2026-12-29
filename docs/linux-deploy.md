@@ -182,7 +182,7 @@ promtool check rules /etc/prometheus/rules/search-iwara-alerts.yml
 
 ## Backups & Restore
 
-`search-iwara-backup.timer` (on `systemd`) and the `backup` service (in Docker Compose) run daily using SQLite's online backup API, verify `PRAGMA quick_check` and free disk headroom before writing, and rotate older snapshots in `<db_dir>/backups` (`/data/backups` in Docker).
+`search-iwara-backup.timer` (on `systemd`) and the `backup` service (in Docker Compose) run daily using SQLite's online backup API, verify `PRAGMA quick_check` and free disk headroom before writing, and rotate older snapshots. On a Linux host, check `SEARCH_IWARA_BACKUP_DIR` in the service environment file. It defaults to `<db_dir>/backups`. Docker Compose stores backups in `/data/backups`.
 
 > [!IMPORTANT]
 > **Rolling back from v0.3.0 to v0.2.2** requires a pre-upgrade Schema v4 snapshot.
@@ -209,7 +209,15 @@ Replace `BACKUP` with the snapshot you want to restore (both `.sqlite3.gz` and u
   # Read only deployment paths and listener settings. Parse the systemd file as data.
   SETTINGS=$(sudo python3 -I - <<'PYCONFIG'
 import shlex
+import subprocess
 from pathlib import Path
+
+def unit_value(key):
+    result = subprocess.run(
+        ["systemctl", "show", "-p", key, "--value", "search-iwara-web.service"],
+        text=True, capture_output=True,
+    )
+    return result.stdout.strip() if result.returncode == 0 else ""
 
 keys = ("APP_DIR", "SEARCH_IWARA_DB", "SEARCH_IWARA_HOST", "SEARCH_IWARA_PORT",
         "SEARCH_IWARA_SERVICE_USER", "SEARCH_IWARA_SERVICE_GROUP")
@@ -217,10 +225,21 @@ values = {}
 for line in Path("/etc/search-iwara/search-iwara.env").read_text(encoding="utf-8").splitlines():
     key, _, raw = line.partition("=")
     if key in keys:
-        value, = shlex.split(raw)
-        if not value or any(ch.isspace() for ch in value):
+        fields = shlex.split(raw)
+        if len(fields) == 1 and fields[0]:
+            values[key] = fields[0]
+        elif raw.strip():
             raise SystemExit(f"Check {key} before restoring")
-        values[key] = value
+
+# Older installations may store the account only in the web unit.
+user, group = keys[-2:]
+if user not in values:
+    values[user] = unit_value("User") or "searchiwara"
+if group not in values:
+    values[group] = unit_value("Group") or values[user]
+for key in keys:
+    if not values.get(key) or any(ch.isspace() for ch in values[key]):
+        raise SystemExit(f"Check {key} before restoring")
 print(*(values[key] for key in keys))
 PYCONFIG
   )
