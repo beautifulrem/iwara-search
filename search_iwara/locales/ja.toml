@@ -132,6 +132,8 @@
 
 "combo.loading" = "検索中…"
 "combo.empty" = "候補がありません"
+"combo.error" = "候補を読み込めませんでした"
+"combo.retry" = "再試行"
 "combo.results#one" = "{n} 件の候補。上下キーで選択"
 "combo.results#other" = "{n} 件の候補。上下キーで選択"
 "combo.added" = "{name} を追加しました"

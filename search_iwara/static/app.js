@@ -275,6 +275,9 @@ function highlight(text, query) {
 }
 
 /** @typedef {"include" | "require" | "negative"} ChipTone */
+/** @typedef {"idle" | "loading" | "ready" | "error"} ComboStatus */
+/** @typedef {{ selected: Array<[string, string]>, pending: string }} ComboSnapshot */
+/** @typedef {{ snapshot: () => ComboSnapshot, clear: () => void, restore: (snap: ComboSnapshot) => void }} ComboboxHandle */
 
 /** @param {string} id @param {string} name @param {ChipTone} tone */
 function createChip(id, name, tone) {
@@ -306,6 +309,9 @@ function initCombobox(container) {
   const listbox = container.querySelector('[role="listbox"]');
   const popup = container.querySelector(".combo__popup");
   const message = container.querySelector(".combo__message");
+  const errorBox = container.querySelector(".combo__error");
+  const errorText = container.querySelector(".combo__error-text");
+  const retryBtn = container.querySelector("[data-combo-retry]");
   const hidden = container.querySelector("[data-combo-value]");
   const chips = container.querySelector("[data-combo-chips]");
   if (
@@ -335,6 +341,8 @@ function initCombobox(container) {
   }
   /** @type {Entity[]} */
   let options = [];
+  /** @type {ComboStatus} */
+  let status = "idle";
   let active = -1;
   /** @type {AbortController | null} */
   let controller = null;
@@ -376,6 +384,10 @@ function initCombobox(container) {
     if (expanded) {
       positionPopup();
     } else {
+      window.clearTimeout(timer);
+      controller?.abort();
+      controller = null;
+      container.removeAttribute("aria-busy");
       popup.classList.remove("is-dropup", "is-compact");
       active = -1;
       input.removeAttribute("aria-activedescendant");
@@ -398,6 +410,15 @@ function initCombobox(container) {
   const setMessage = (text) => {
     message.textContent = text;
     message.hidden = !text;
+  };
+
+  /** @param {string} text */
+  const setError = (text) => {
+    if (errorText instanceof HTMLElement) errorText.textContent = text;
+    if (retryBtn instanceof HTMLButtonElement && i18n.i18nRetry) {
+      retryBtn.textContent = i18n.i18nRetry;
+    }
+    if (errorBox instanceof HTMLElement) errorBox.hidden = !text;
   };
 
   /** @param {number} index */
@@ -468,6 +489,7 @@ function initCombobox(container) {
       option.addEventListener("click", () => choose(index));
       listbox.append(option);
     });
+    setError("");
     setMessage(options.length ? "" : i18n.i18nEmpty ?? "");
     setExpanded(true);
     announceCount(options.length);
@@ -476,7 +498,11 @@ function initCombobox(container) {
   /** @param {string} query */
   const load = async (query) => {
     controller?.abort();
-    controller = new AbortController();
+    const currentController = new AbortController();
+    controller = currentController;
+    status = "loading";
+    options = [];
+    setError("");
     setMessage(i18n.i18nLoading ?? "");
     listbox.replaceChildren();
     setExpanded(true);
@@ -485,23 +511,42 @@ function initCombobox(container) {
       const url = new URL(api, window.location.origin);
       url.searchParams.set("query", query);
       url.searchParams.set("counts", "1");
-      const response = await fetch(url, { signal: controller.signal, headers: { Accept: "application/json" } });
+      const response = await fetch(url, { signal: currentController.signal, headers: { Accept: "application/json" } });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      /** @type {unknown} */
+      const data = await response.json();
+      if (!Array.isArray(data)) throw new Error("Invalid lookup response");
+      if (controller !== currentController) return;
       /** @type {Entity[]} */
-      const items = response.ok ? await response.json() : [];
+      const items = data;
+      status = "ready";
       options = items.filter((item) => !selected.has(String(item.id)));
       render(query);
     } catch (error) {
-      if (!(error instanceof DOMException && error.name === "AbortError")) {
-        options = [];
-        render(query);
+      if ((error instanceof DOMException && error.name === "AbortError") || controller !== currentController) {
+        return;
       }
+      status = "error";
+      options = [];
+      listbox.replaceChildren();
+      setMessage("");
+      const errMsg = i18n.i18nError ?? "";
+      setError(errMsg);
+      setExpanded(true);
+      window.clearTimeout(announceTimer);
+      announcedCount = null;
+      if (errMsg) announce(errMsg);
     } finally {
-      container.removeAttribute("aria-busy");
+      if (controller === currentController) container.removeAttribute("aria-busy");
     }
   };
 
   const schedule = () => {
-    window.clearTimeout(timer);
+    // Old matches must not be selectable while the new query is debouncing.
+    setExpanded(false);
+    status = "idle";
+    options = [];
+    listbox.replaceChildren();
     const query = input.value.trim();
     if (parentForm instanceof HTMLFormElement) syncFilterGroupBadges(parentForm);
     timer = window.setTimeout(() => load(query), 150);
@@ -532,7 +577,11 @@ function initCombobox(container) {
         }
         break;
       case "Enter":
-        if (expanded && options.length) {
+        if (expanded && status === "error") {
+          event.preventDefault();
+          window.clearTimeout(timer);
+          load(input.value.trim());
+        } else if (expanded && options.length) {
           event.preventDefault();
           choose(active >= 0 ? active : 0);
         } else if (input.value.trim()) {
@@ -548,12 +597,15 @@ function initCombobox(container) {
           setExpanded(false);
         } else if (input.value) {
           event.preventDefault();
+          setExpanded(false);
           input.value = "";
           if (parentForm instanceof HTMLFormElement) syncFilterGroupBadges(parentForm);
         }
         break;
       case "Tab":
-        setExpanded(false);
+        if (!(expanded && status === "error" && !event.shiftKey)) {
+          setExpanded(false);
+        }
         break;
       case "Backspace":
         if (!input.value && selected.size) {
@@ -565,6 +617,24 @@ function initCombobox(container) {
         break;
     }
   });
+
+  if (retryBtn instanceof HTMLButtonElement) {
+    // mousedown keeps focus in the combobox container so focusout does not collapse the popup.
+    retryBtn.addEventListener("mousedown", (event) => event.preventDefault());
+    retryBtn.addEventListener("click", () => {
+      window.clearTimeout(timer);
+      input.focus();
+      load(input.value.trim());
+    });
+    retryBtn.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setExpanded(false);
+        input.focus();
+      }
+    });
+  }
 
   container.addEventListener("focusout", (event) => {
     const next = event.relatedTarget;
@@ -581,6 +651,34 @@ function initCombobox(container) {
   });
 
   if (parentForm instanceof HTMLFormElement) {
+    const handles = formComboboxes.get(parentForm) ?? [];
+    /** @param {ComboSnapshot} snap */
+    const restore = (snap) => {
+      setExpanded(false);
+      status = "idle";
+      options = [];
+      listbox.replaceChildren();
+      selected.clear();
+      chips.replaceChildren();
+      for (const [id, name] of snap.selected) {
+        selected.set(id, name);
+        chips.append(createChip(id, name, chipTone));
+      }
+      input.value = snap.pending;
+      setError("");
+      setMessage("");
+      syncHidden();
+    };
+    handles.push({
+      snapshot: () => ({
+        selected: [...selected.entries()],
+        pending: input.defaultValue,
+      }),
+      clear: () => restore({ selected: [], pending: "" }),
+      restore,
+    });
+    formComboboxes.set(parentForm, handles);
+
     const resolvers = formResolvers.get(parentForm) ?? [];
     resolvers.push(() => {
       const pending = input.value.trim();
@@ -609,6 +707,17 @@ function initCombobox(container) {
 
 /** @type {WeakMap<HTMLFormElement, Array<() => boolean>>} */
 const formResolvers = new WeakMap();
+/** @type {WeakMap<HTMLFormElement, ComboboxHandle[]>} */
+const formComboboxes = new WeakMap();
+
+/** @param {string} value */
+const countQueryTokens = (value) =>
+  value
+    .normalize("NFKC")
+    .replace(/[\u200b\ufeff]/g, "")
+    .trim()
+    .split(/[\s\u001c-\u001f\u0085,，、]+/)
+    .filter(Boolean).length;
 
 /** @param {HTMLFormElement} form */
 function syncFilterGroupBadges(form) {
@@ -662,11 +771,78 @@ function syncSheetPresets(form) {
 }
 
 function initFilterForms() {
+  const siteSearch = document.getElementById("site-search");
   for (const form of document.querySelectorAll("form[data-filter-form]")) {
     if (!(form instanceof HTMLFormElement)) continue;
     syncFilterGroupBadges(form);
+
+    const syncedQ = form.querySelector("[data-sync-header-q]");
+    const keywordMode = form.querySelector("[data-keyword-mode]");
+    const effectiveQuery = () => {
+      if (siteSearch instanceof HTMLInputElement) return siteSearch.value;
+      return syncedQ instanceof HTMLInputElement ? syncedQ.value : "";
+    };
+    const syncKeywordMode = () => {
+      if (keywordMode instanceof HTMLElement) {
+        keywordMode.hidden = countQueryTokens(effectiveQuery()) < 2;
+      }
+    };
+    syncKeywordMode();
+    if (siteSearch instanceof HTMLInputElement) {
+      siteSearch.addEventListener("input", syncKeywordMode);
+      siteSearch.addEventListener("change", syncKeywordMode);
+    }
+
+    // Snapshot committed server state so dismissing the dialog without submit discards drafts.
+    const comboSnaps = (formComboboxes.get(form) ?? []).map((handle) => ({
+      handle,
+      snap: handle.snapshot(),
+    }));
+    const rangeInputs = [...form.querySelectorAll("fieldset.range input")].filter(
+      /** @returns {el is HTMLInputElement} */ (el) => el instanceof HTMLInputElement,
+    );
+    // Firefox may restore submitted control values from session history before
+    // this script runs. The markup still holds the filters for the current URL.
+    const rangeSnaps = rangeInputs.map((input) => ({ input, value: input.defaultValue }));
+    const titleModeRadios = [...form.querySelectorAll('input[name="title_mode"]')].filter(
+      /** @returns {el is HTMLInputElement} */ (el) => el instanceof HTMLInputElement,
+    );
+    const initialTitleMode = titleModeRadios.find((radio) => radio.defaultChecked)?.value ?? "all";
+    const groupSnaps = [...form.querySelectorAll("details[data-fgroup]")].filter(
+      /** @returns {el is HTMLDetailsElement} */ (el) => el instanceof HTMLDetailsElement,
+    ).map((details) => ({ details, open: details.open }));
+
+    const restoreCommitted = () => {
+      for (const { handle, snap } of comboSnaps) handle.restore(snap);
+      for (const { input, value } of rangeSnaps) input.value = value;
+      for (const radio of titleModeRadios) radio.checked = radio.value === initialTitleMode;
+      for (const { details, open } of groupSnaps) details.open = open;
+      syncSheetPresets(form);
+      syncKeywordMode();
+    };
+
+    const dialog = form.closest("dialog");
+    if (dialog instanceof HTMLDialogElement) {
+      new MutationObserver(() => {
+        if (dialog.open) syncKeywordMode();
+      }).observe(dialog, { attributes: true, attributeFilter: ["open"] });
+      // Submission already captured the URL. A later dismissal, including after
+      // a back/forward cache restore, always discards the current draft.
+      dialog.addEventListener("close", restoreCommitted);
+    }
+
     form.addEventListener("click", (event) => {
       if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      const clearLink = event.target instanceof Element ? event.target.closest("[data-filter-clear]") : null;
+      if (clearLink instanceof HTMLElement) {
+        event.preventDefault();
+        for (const { handle } of comboSnaps) handle.clear();
+        for (const input of rangeInputs) input.value = "";
+        for (const radio of titleModeRadios) radio.checked = radio.value === "all";
+        syncSheetPresets(form);
+        announce(clearLink.textContent?.trim() ?? "");
+        return;
+      }
       const chip = event.target instanceof Element ? event.target.closest(".preset-chip[data-preset-field]") : null;
       if (!(chip instanceof HTMLElement)) return;
       const field = namedInput(form, chip.dataset.presetField);
@@ -686,8 +862,6 @@ function initFilterForms() {
     form.addEventListener("change", () => syncSheetPresets(form));
     form.addEventListener("submit", (event) => {
       event.preventDefault();
-      const siteSearch = document.getElementById("site-search");
-      const syncedQ = form.querySelector("[data-sync-header-q]");
       if (
         siteSearch instanceof HTMLInputElement &&
         syncedQ instanceof HTMLInputElement &&
@@ -698,13 +872,14 @@ function initFilterForms() {
       for (const resolvePending of formResolvers.get(form) ?? []) {
         if (!resolvePending()) return;
       }
+      const multiToken = countQueryTokens(syncedQ instanceof HTMLInputElement ? syncedQ.value : effectiveQuery()) >= 2;
       const params = new URLSearchParams();
       for (const [key, rawValue] of new FormData(form).entries()) {
         if (typeof rawValue !== "string") continue;
         const value = rawValue.trim();
         if (!value) continue;
         if (key === "sort" && value === "published_desc") continue;
-        if (key === "title_mode" && value === "all") continue;
+        if (key === "title_mode" && (value === "all" || !multiToken)) continue;
         params.append(key, value);
       }
       startProgress();
@@ -815,6 +990,18 @@ function enhanceTaxonomyOps(savedHref) {
     link.classList.toggle("is-active", active);
     if (active) link.setAttribute("aria-current", "true");
     else link.removeAttribute("aria-current");
+    const use = link.querySelector("use");
+    if (use) {
+      const currentHref = use.getAttribute("href") ?? "";
+      const base = currentHref.split("#")[0];
+      const iconName = op === "inc" ? (active ? "check" : "plus") : active ? "x" : "minus";
+      if (base) use.setAttribute("href", `${base}#i-${iconName}`);
+    }
+    const label = active ? link.dataset.labelActive : link.dataset.labelInactive;
+    if (label) {
+      link.setAttribute("aria-label", label);
+      link.setAttribute("title", label);
+    }
     const chip = link.closest(".tax-chip");
     if (chip) {
       chip.classList.toggle("is-included", inPos);
