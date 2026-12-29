@@ -74,6 +74,48 @@ def empty_app_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
     thread.join(timeout=10)
 
 
+@pytest.fixture(scope="module")
+def taxonomy_app_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
+    db = tmp_path_factory.mktemp("e2e_taxonomy") / "taxonomy.sqlite3"
+    store = CrawlStore.open(db)
+    seed(
+        store,
+        (
+            make_detail(
+                900,
+                title="taxonomy wrap regression clip",
+                author=(91, "CreatorWithAnUnbrokenLongIdentifierNameForNarrowViewports"),
+                origins=[(92, "OriginSeriesUnbrokenLongIdentifierWithoutSpaces2026")],
+                characters=[(93, "CharacterLongUnbrokenNameWithoutSpacesOrHyphens")],
+                tags=[
+                    (94, "SuperLongUnbrokenTaxonomyTagNameWithoutAnySpacesOrHyphens2026"),
+                    (95, "Cafe\u0301Re\u0301sume\u0301CombiningMarkTag\u0308\u0301WithoutSpaces"),
+                    (96, "猫"),
+                ],
+                views=1500,
+                favorites=250,
+                comment="Taxonomy wrap regression test",
+            ),
+        ),
+    )
+    store.close()
+
+    port = _free_port()
+    server = uvicorn.Server(
+        uvicorn.Config(create_app(get_settings(db_path=db)), port=port, log_level="warning")
+    )
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 15
+    while not server.started:
+        if time.monotonic() > deadline:
+            raise RuntimeError("taxonomy server did not start")
+        time.sleep(0.05)
+    yield f"http://127.0.0.1:{port}"
+    server.should_exit = True
+    thread.join(timeout=10)
+
+
 def hermetic(target: BrowserContext | Page, app_url: str) -> None:
     """Serve only the app under test: every other request (e.g. the fixture thumbnails on
     oreno3d.com) gets an immediate 404, so results never depend on the network."""
