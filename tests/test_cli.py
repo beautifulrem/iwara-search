@@ -229,6 +229,54 @@ def test_sync_latest_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     assert "new=3" in output
 
 
+@pytest.mark.parametrize("mode", ["latest", "full"])
+def test_no_migrate_never_runs_migrations_on_the_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    db_path = tmp_path / "catalogue #1?.sqlite3"
+    assert invoke("db", "migrate", "--db-path", str(db_path))[0] == 0
+    install_client(monkeypatch, FakeClient([2, 1]))
+
+    def unexpected_migration(_connection: sqlite3.Connection) -> None:
+        pytest.fail("a scheduled sync must never run migrations")
+
+    monkeypatch.setattr("search_iwara.storage.crawl_store.migrate", unexpected_migration)
+    code, output = invoke("sync", mode, "--no-migrate", "--db-path", str(db_path), "--max-pages", "1")
+    assert code == 0, output
+    assert "new=2" in output
+
+
+def test_no_migrate_cannot_recreate_a_database_removed_during_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "existing.sqlite3"
+    assert invoke("db", "migrate", "--db-path", str(db_path))[0] == 0
+    original_connect = sqlite3.connect
+
+    def remove_before_open(*args: object, **kwargs: object) -> sqlite3.Connection:
+        db_path.unlink()
+        return original_connect(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(sqlite3, "connect", remove_before_open)
+    code, _ = invoke("sync", "latest", "--no-migrate", "--db-path", str(db_path))
+    assert code == cli.EXIT_FAILURES
+    assert not db_path.exists()
+
+
+def test_no_migrate_does_not_enable_wal_on_rejected_schema(tmp_path: Path) -> None:
+    db_path = tmp_path / "old.sqlite3"
+    connection = sqlite3.connect(db_path)
+    try:
+        connection.execute("PRAGMA journal_mode=DELETE")
+        connection.execute("PRAGMA user_version=1")
+    finally:
+        connection.close()
+    original = db_path.read_bytes()
+    code, _ = invoke("sync", "latest", "--no-migrate", "--db-path", str(db_path))
+    assert code == cli.EXIT_FAILURES
+    assert db_path.read_bytes() == original
+
+
 def test_sync_latest_no_migrate_protects_old_missing_and_newer_schemas(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

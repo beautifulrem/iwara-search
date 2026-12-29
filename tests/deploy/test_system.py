@@ -49,6 +49,29 @@ def test_run_service_command_uses_argv_and_drops_privileges(monkeypatch: pytest.
     assert kwargs["check"] is False
 
 
+def test_backup_supports_installed_cli_before_compress_flag(monkeypatch: pytest.MonkeyPatch):
+    config = make_config()
+
+    def fake_run(
+        cmd: list[str], *, env: dict[str, str], **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        assert cmd == [
+            config.venv_bin,
+            "db",
+            "backup",
+            "--dest",
+            config.backup_dir,
+            "--keep",
+            str(config.backup_keep),
+        ]
+        assert env["SEARCH_IWARA_BACKUP_COMPRESS"] == "1"
+        assert env["SEARCH_IWARA_DB"] == config.db_path
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(shell, "run", fake_run)
+    assert system.backup_now(config) == 0
+
+
 def test_metrics_access_summary():
     assert "bearer" in system.metrics_access_summary(make_config(metrics_token="t" * 32))
     assert "disabled" in system.metrics_access_summary(make_config(deploy_mode="public", web_host="0.0.0.0"))
@@ -133,7 +156,7 @@ def _stub_install_host(
 
     monkeypatch.setattr(system, "ensure_service_account", lambda _cfg: None)
     monkeypatch.setattr(system, "prepare_directories", lambda _cfg: None)
-    monkeypatch.setattr(system, "sync_venv", lambda _cfg: None)
+    monkeypatch.setattr(system, "sync_venv", lambda _cfg: events.append("sync_venv"))
     monkeypatch.setattr(system, "check_service_access", lambda _cfg: None)
     monkeypatch.setattr(system, "write_env_file", fake_write_env)
     monkeypatch.setattr(system, "write_units", fake_write_units)
@@ -171,6 +194,9 @@ def test_update_deployment_serializes_backup_and_keeps_web_serving_during_snapsh
 ):  # type: ignore[no-untyped-def]
     app_dir = tmp_path / "app"
     app_dir.mkdir()
+    (app_dir / ".git").mkdir()
+    (app_dir / ".venv/bin").mkdir(parents=True)
+    (app_dir / ".venv/bin/search-iwara").touch()
     db_file = tmp_path / "oreno3d.sqlite3"
     db_file.write_bytes(b"sqlite")
     config = make_config(app_dir=str(app_dir), db_path=str(db_file))
@@ -201,6 +227,8 @@ def test_update_deployment_serializes_backup_and_keeps_web_serving_during_snapsh
 
     assert stop_sync_timer < stop_sync_service < backup_idx
     assert stop_backup_timer < stop_backup_service < backup_idx
+    pull_idx = events.index(f"git -C {app_dir} pull --ff-only")
+    assert backup_idx < pull_idx < events.index("sync_venv") < write_env_idx
     assert backup_idx < write_env_idx < write_units_idx < daemon_reload_idx < stop_web < migrate_idx
     assert migrate_idx < restart_web
 
@@ -210,6 +238,9 @@ def test_update_deployment_aborts_on_nonzero_backup_and_restores_active_timers(
 ):  # type: ignore[no-untyped-def]
     app_dir = tmp_path / "app"
     app_dir.mkdir()
+    (app_dir / ".git").mkdir()
+    (app_dir / ".venv/bin").mkdir(parents=True)
+    (app_dir / ".venv/bin/search-iwara").touch()
     db_file = tmp_path / "oreno3d.sqlite3"
     db_file.write_bytes(b"sqlite")
     config = make_config(app_dir=str(app_dir), db_path=str(db_file))
@@ -234,6 +265,8 @@ def test_update_deployment_aborts_on_nonzero_backup_and_restores_active_timers(
     assert events.index("systemctl stop search-iwara-backup.service") < backup_idx
     assert events.index("systemctl start search-iwara-sync.timer") > backup_idx
     assert events.index("systemctl start search-iwara-backup.timer") > backup_idx
+    assert "sync_venv" not in events
+    assert not any(event.startswith("git ") for event in events)
     assert "systemctl stop search-iwara-web.service" not in events
     assert "systemctl restart search-iwara-web.service" not in events
     assert "systemctl start search-iwara-web.service" not in events
@@ -335,6 +368,20 @@ def test_update_deployment_skip_backup_bypasses_backup(tmp_path, paths, monkeypa
 
     assert "backup_now" not in events
     assert "migrate_database" in events
+
+
+def test_apply_install_existing_database_without_previous_install(
+    tmp_path, paths, monkeypatch: pytest.MonkeyPatch
+):  # type: ignore[no-untyped-def]
+    db_file = tmp_path / "import.sqlite3"
+    db_file.touch()
+    config = make_config(app_dir=str(tmp_path), db_path=str(db_file))
+    events = _stub_install_host(monkeypatch, unit_states={})
+
+    system.apply_install(config, paths)
+
+    assert events.index("sync_venv") < events.index("backup_now") < events.index("migrate_database")
+    assert events.count("backup_now") == 1
 
 
 def test_apply_install_fresh_install_skips_backup_when_db_missing(

@@ -242,8 +242,9 @@ class LogProgress:
 SyncAction = Callable[[SyncService, SyncProgress], Awaitable[SyncSummary]]
 
 
-def _require_current_schema(db_path: Path) -> None:
-    """Ensure ``db_path`` exists and is already at ``SCHEMA_VERSION`` (read-only)."""
+def _open_sync_store(db_path: Path, *, allow_migrate: bool) -> CrawlStore:
+    if allow_migrate:
+        return CrawlStore.open(db_path)
 
     if not db_path.exists():
         logger.error(
@@ -252,14 +253,17 @@ def _require_current_schema(db_path: Path) -> None:
         )
         raise typer.Exit(EXIT_FAILURES)
     try:
-        connection = connect(db_path, readonly=True)
-        try:
-            version = current_version(connection)
-        finally:
-            connection.close()
-    except (StorageError, sqlite3.Error) as exc:
+        # Validate the writer itself under sync_lock. Never reopen the path or
+        # invoke migrate after checking a potentially different file.
+        connection = connect(db_path, check_existing=lambda conn: _require_current_schema(db_path, conn))
+    except sqlite3.Error as exc:
         logger.error("cannot inspect database schema at %s: %s", db_path, exc)
         raise typer.Exit(EXIT_FAILURES) from exc
+    return CrawlStore(connection)
+
+
+def _require_current_schema(db_path: Path, connection: sqlite3.Connection) -> None:
+    version = current_version(connection)
     if version > SCHEMA_VERSION:
         err = schema_version_error(version)
         logger.error("%s", err)
@@ -293,7 +297,7 @@ def _run_sync(mode: SyncMode, settings: Settings, action: SyncAction, *, allow_m
             for sig in (signal.SIGTERM, signal.SIGINT):
                 with contextlib.suppress(NotImplementedError, RuntimeError):  # Windows / non-main thread
                     loop.add_signal_handler(sig, main_task.cancel)
-        store = CrawlStore.open(settings.db_path)
+        store = _open_sync_store(settings.db_path, allow_migrate=allow_migrate)
         try:
             async with Oreno3dClient(settings) as client:
                 service = SyncService(store, client, SyncOptions.from_settings(settings))
@@ -304,8 +308,6 @@ def _run_sync(mode: SyncMode, settings: Settings, action: SyncAction, *, allow_m
 
     try:
         with sync_lock(settings.db_path):
-            if not allow_migrate:
-                _require_current_schema(settings.db_path)
             summary = asyncio.run(runner())
     except SyncLockedError as exc:
         logger.warning("%s", exc)

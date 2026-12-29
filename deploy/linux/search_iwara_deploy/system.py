@@ -76,6 +76,8 @@ def service_env(config: DeployConfig, *, interactive: bool = False) -> dict[str,
     env.update({key: values[key] for key in RUNTIME_ENV_KEYS if values[key]})
     if interactive:
         env["SEARCH_IWARA_LOG_FORMAT"] = "text"
+        # Older installed CLIs ignore this setting but reject the --compress flag.
+        env["SEARCH_IWARA_BACKUP_COMPRESS"] = "1"
     return env
 
 
@@ -534,15 +536,33 @@ def wait_for_health(config: DeployConfig, attempts: int = 15) -> bool:
     return False
 
 
-def apply_install(config: DeployConfig, paths: Paths, *, skip_backup: bool = False) -> None:
+def _prepare_release(config: DeployConfig, paths: Paths, *, skip_backup: bool, update: bool) -> None:
+    needs_backup = not skip_backup and Path(config.db_path).exists()
+    # uv installs the project editable. Even git pull can change the code
+    # run by the existing web unit's ExecStartPre on an automatic restart.
+    # Only a first install with an imported database needs a new CLI first.
+    first_install = (
+        not update and not (paths.systemd_dir / WEB_UNIT).exists() and not Path(config.venv_bin).exists()
+    )
+    if needs_backup and not first_install:
+        _pre_upgrade_backup(config)
+    if update:
+        _pull_checkout(config)
+    sync_venv(config)
+    check_service_access(config)
+    if needs_backup and first_install:
+        _pre_upgrade_backup(config)
+
+
+def apply_install(
+    config: DeployConfig, paths: Paths, *, skip_backup: bool = False, update: bool = False
+) -> None:
     errors = validate_config(config)
     if errors:
         raise DeployError("invalid configuration:\n  - " + "\n  - ".join(errors))
     os.umask(0o022)
     ensure_service_account(config)
     prepare_directories(config)
-    sync_venv(config)
-    check_service_access(config)
     stopped_timers: list[str] = []
     try:
         for timer, service in ((SYNC_TIMER, SYNC_SERVICE), (BACKUP_TIMER, BACKUP_SERVICE)):
@@ -553,14 +573,7 @@ def apply_install(config: DeployConfig, paths: Paths, *, skip_backup: bool = Fal
             service_active, _ = shell.systemctl_state(service)
             if service_active in _STOPPABLE_SERVICE_STATES:
                 shell.run(["systemctl", "stop", service])
-        if not skip_backup and Path(config.db_path).exists():
-            print("Taking pre-upgrade database backup...")
-            code = backup_now(config)
-            if code != 0:
-                raise DeployError(
-                    f"pre-upgrade backup failed (exit {code}); aborting before migration "
-                    "(pass --skip-backup to bypass)"
-                )
+        _prepare_release(config, paths, skip_backup=skip_backup, update=update)
         write_env_file(paths.env_file, config)
         write_units(config, paths)
         shell.run(["systemctl", "daemon-reload"])
@@ -586,7 +599,21 @@ def apply_install(config: DeployConfig, paths: Paths, *, skip_backup: bool = Fal
 
 
 def update_deployment(config: DeployConfig, paths: Paths, *, skip_backup: bool = False) -> None:
-    """git pull -> uv sync -> quiesce timers/jobs -> backup -> re-render -> stop web -> migrate -> restart."""
+    """Back up with the installed release before changing the live checkout or venv."""
+    apply_install(config, paths, skip_backup=skip_backup, update=True)
+
+
+def _pre_upgrade_backup(config: DeployConfig) -> None:
+    print("Taking pre-upgrade database backup...")
+    code = backup_now(config)
+    if code != 0:
+        raise DeployError(
+            f"pre-upgrade backup failed (exit {code}); aborting before migration "
+            "(pass --skip-backup to bypass)"
+        )
+
+
+def _pull_checkout(config: DeployConfig) -> None:
     app_dir = Path(config.app_dir)
     if (app_dir / ".git").exists():
         owner = pwd.getpwuid(app_dir.stat().st_uid)
@@ -600,13 +627,12 @@ def update_deployment(config: DeployConfig, paths: Paths, *, skip_backup: bool =
         )
     else:
         print(f"{app_dir} is not a git checkout; skipping git pull.")
-    apply_install(config, paths, skip_backup=skip_backup)
 
 
 def backup_now(config: DeployConfig) -> int:
     code = run_service_command(
         config,
-        ["db", "backup", "--compress", "--dest", config.backup_dir, "--keep", str(config.backup_keep)],
+        ["db", "backup", "--dest", config.backup_dir, "--keep", str(config.backup_keep)],
         interactive=True,
     )
     print("Backup finished." if code == 0 else f"Backup failed (exit {code}).")
