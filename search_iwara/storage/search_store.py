@@ -35,6 +35,7 @@ MAX_QUERY_TOKENS: Final = 8
 TRIGRAM_MIN_LENGTH: Final = 3
 FACET_SAMPLE_CAP: Final = 2_000
 FACET_ORDER_KINDS: Final[tuple[EntityKind, ...]] = ("characters", "tags", "authors", "origins")
+TAG_COUNT_MAX_CANDIDATES: Final = 100_000
 FTS_HIGH_CARDINALITY_PROBE: Final = 2_000
 FTS_EXISTS_MAX_WINDOW: Final = 720
 FTS_EXISTS_PILOT_SCAN: Final = 64
@@ -60,7 +61,7 @@ class _StructuredWhere:
     has_selective_driver: bool
     range_clauses: list[str]
     range_params: list[Any]
-    required_tag_index: int | None
+    required_tag: tuple[int, int] | None  # clause index and internal tag ID
 
 
 def _without_disjunctive_any(filters: SearchFilters, kind: EntityKind) -> SearchFilters | None:
@@ -260,7 +261,7 @@ class SearchStore:
         clauses = ["m.status = 'active'"]
         params: list[Any] = []
         has_selective_driver = False
-        required_tag_index = None
+        required_tag = None
         indexed_range_clauses: list[str] = []
         indexed_range_params: list[Any] = []
 
@@ -272,7 +273,7 @@ class SearchStore:
                     has_selective_driver = True
                 if field_name == "tag_all" and len(extra_clauses) > 1:
                     # _entity_clause puts the least frequent required tag first.
-                    required_tag_index = len(clauses)
+                    required_tag = (len(clauses), int(extra_params[0]))
                 clauses.extend(extra_clauses)
                 params.extend(extra_params)
 
@@ -307,7 +308,7 @@ class SearchStore:
             has_selective_driver,
             indexed_range_clauses,
             indexed_range_params,
-            required_tag_index,
+            required_tag,
         )
 
     def _has_selective_range_filter(
@@ -413,6 +414,16 @@ class SearchStore:
                 if scanned == FTS_EXISTS_PILOT_SCAN and len(matched) < FTS_EXISTS_PILOT_MIN_HITS:
                     return None
         return None
+
+    def _tag_count_fits_budget(self, tag_id: int) -> bool:
+        # entity_stats counts active movies, but the reverse index also contains
+        # missing and suppressed ones. Probe only that covering index before
+        # driving a join with more candidates than the active-movie scan.
+        budget = min(active_movie_count(self.conn), TAG_COUNT_MAX_CANDIDATES)
+        excess = self.conn.execute(
+            "SELECT 1 FROM movie_tags WHERE tag_id = ? LIMIT 1 OFFSET ?", (tag_id, budget)
+        ).fetchone()
+        return excess is None
 
     def _bounded_count(
         self, where_sql: str, params: list[Any], *, max_results: int, tag_driver: bool = False
@@ -575,18 +586,20 @@ class SearchStore:
 
         def count_matches() -> tuple[int, bool]:
             if (
-                structured.required_tag_index is not None
+                structured.required_tag is not None
                 and not text_clause
                 and not structured.has_selective_driver
                 and not structured.range_clauses
             ):
                 # Counting needs no display order. Stream the required tag's unique
                 # movie IDs from the reverse index, avoiding random probes in hot-score order.
-                count_clauses = non_text_clauses.copy()
-                count_clauses[structured.required_tag_index] = "driver.tag_id = ?"
-                return self._bounded_count(
-                    " AND ".join(count_clauses), params, max_results=max_results, tag_driver=True
-                )
+                clause_index, tag_id = structured.required_tag
+                if self._tag_count_fits_budget(tag_id):
+                    count_clauses = non_text_clauses.copy()
+                    count_clauses[clause_index] = "driver.tag_id = ?"
+                    return self._bounded_count(
+                        " AND ".join(count_clauses), params, max_results=max_results, tag_driver=True
+                    )
             if fts is None or (len(fts.branches) == 2 and fts.mode == "all"):
                 return self._bounded_count(where_sql, params, max_results=max_results)
             return self._bounded_count_fts(fts, non_text_where, non_text_params, max_results=max_results)

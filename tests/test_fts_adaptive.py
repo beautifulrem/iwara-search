@@ -686,3 +686,28 @@ def test_popular_required_tags_stream_count_in_relation_order(
     finally:
         fts_conn.execute("ROLLBACK TO large_tags")
         fts_conn.execute("RELEASE large_tags")
+
+
+def test_tag_count_falls_back_when_old_relations_outnumber_active_movies(
+    fts_conn: sqlite3.Connection,
+) -> None:
+    store = SearchStore(fts_conn)
+    fts_conn.execute("SAVEPOINT inactive_tags")
+    try:
+        # Qualify for the large-tag plan, but leave only the last 20 movies active.
+        # Both tags retain more than 20 links, including older missing movies.
+        fts_conn.execute("UPDATE entity_stats SET movie_count = 30000 WHERE kind = 'tags'")
+        fts_conn.execute("UPDATE movies SET status = 'missing' WHERE source_site_id <= 140")
+        statements: list[str] = []
+        fts_conn.set_trace_callback(statements.append)
+        try:
+            _assert_parity(store, SearchFilters(tag_all=[1, 10]), page=2, page_size=1, max_results=3)
+        finally:
+            fts_conn.set_trace_callback(None)
+        assert not any("FROM movie_tags driver CROSS JOIN movies m" in sql for sql in statements)
+        probe = next(sql for sql in statements if "FROM movie_tags WHERE tag_id =" in sql and "OFFSET" in sql)
+        plan = [row[3] for row in fts_conn.execute("EXPLAIN QUERY PLAN " + probe)]
+        assert any("idx_movie_tags_reverse" in step for step in plan), plan
+    finally:
+        fts_conn.execute("ROLLBACK TO inactive_tags")
+        fts_conn.execute("RELEASE inactive_tags")
