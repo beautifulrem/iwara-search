@@ -468,11 +468,13 @@ class CrawlStore:
         )
         return attempts
 
-    def clear_error(self, *, entity_type: str, entity_id: str, operation: str) -> None:
-        self.conn.execute(
+    def clear_error(self, *, entity_type: str, entity_id: str, operation: str) -> bool:
+        """Return whether this operation repaired a previously recorded failure."""
+        cursor = self.conn.execute(
             "DELETE FROM crawl_errors WHERE entity_type = ? AND entity_id = ? AND operation = ?",
             (entity_type, entity_id, operation),
         )
+        return cursor.rowcount > 0
 
     def set_state(self, key: str, value: str | int) -> None:
         self.conn.execute(

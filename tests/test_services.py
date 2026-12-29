@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import sqlite3
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -568,6 +570,78 @@ def test_sync_latest_replay_forward_overlap_recovers_shifted_movies(store: Crawl
     assert summary.clean
     assert {15, 14, 13} <= detailed_ids(store)
     assert total_movies(store) == 26
+
+
+@pytest.mark.parametrize("cap", [None, 4])
+def test_main_scan_repair_at_stability_boundary_keeps_forward_overlap(
+    store: CrawlStore, cap: int | None
+) -> None:
+    initial = list(range(24, 0, -1))
+    latest(store, FakeClient(initial, failing_pages={4}), stable_page_limit=3)
+    store.conn.execute("UPDATE crawl_errors SET next_retry_at = NULL")
+    # Exactly one page of uploads moves every missing movie to page 5. Page 4
+    # is now the third stable page, so the normal scan stops after repairing it.
+    shifted = [103, 102, 101, *initial]
+    client = FakeClient(shifted)
+    summary = asyncio.run(SyncService(store, client, OPTIONS).sync_latest(stable_page_limit=3, max_pages=cap))
+    assert summary.clean
+    if cap is not None:
+        assert client.page_calls == [1, 2, 3, 4]
+        retry = FakeClient(shifted)
+        latest(store, retry, stable_page_limit=3)
+        assert retry.page_calls == [1, 2, 3, 5]
+    else:
+        assert client.page_calls == [1, 2, 3, 4, 5]
+    assert detailed_ids(store) == set(shifted)
+    settled = FakeClient(shifted)
+    latest(store, settled, stable_page_limit=3)
+    assert settled.page_calls == [1, 2, 3]
+
+
+def test_overlap_write_failure_rolls_back_listing_repair(store: CrawlStore):
+    ids = list(range(24, 0, -1))
+    latest(store, FakeClient(ids, failing_pages={4}), stable_page_limit=2)
+    store.conn.execute("UPDATE crawl_errors SET next_retry_at = NULL")
+    store.conn.execute(
+        """
+        CREATE TEMP TRIGGER fail_overlap BEFORE INSERT ON crawl_state
+        WHEN NEW.key = 'sync_latest_replay_overlap_pages'
+        BEGIN SELECT RAISE(ABORT, 'checkpoint failed'); END
+        """
+    )
+    with pytest.raises(sqlite3.IntegrityError, match="checkpoint failed"):
+        latest(store, FakeClient(ids), stable_page_limit=2)
+    assert store.failed_listing_pages() == {4}
+    assert total_movies(store) == 21
+
+    store.conn.execute("DROP TRIGGER fail_overlap")
+    followup = FakeClient(ids)
+    latest(store, followup, stable_page_limit=2)
+    assert followup.page_calls == [1, 2, 4, 5]
+    assert detailed_ids(store) == set(ids)
+
+
+@pytest.mark.parametrize("stable_limit", [2, 3])
+def test_repair_and_overlap_survive_progress_callback_failure(store: CrawlStore, stable_limit: int):
+    initial = list(range(24, 0, -1))
+    latest(store, FakeClient(initial, failing_pages={4}), stable_page_limit=3)
+    store.conn.execute("UPDATE crawl_errors SET next_retry_at = NULL")
+    shifted = [103, 102, 101, *initial]
+    progress = Mock()
+
+    def interrupt(*, page: int, **kwargs: object) -> None:
+        if page == 4:
+            raise RuntimeError("interrupted display")
+
+    progress.on_page_done.side_effect = interrupt
+    service = SyncService(store, FakeClient(shifted), OPTIONS)
+    with pytest.raises(RuntimeError, match="interrupted display"):
+        asyncio.run(service.sync_latest(stable_page_limit=stable_limit, progress=progress))
+    assert 4 not in store.failed_listing_pages()
+    followup = FakeClient(shifted)
+    latest(store, followup, stable_page_limit=2)
+    assert followup.page_calls == [1, 2, 5]
+    assert detailed_ids(store) == set(shifted)
 
 
 def test_sync_latest_replay_respects_max_attempts_and_avoids_duplicate_visited_fetch(store: CrawlStore):
