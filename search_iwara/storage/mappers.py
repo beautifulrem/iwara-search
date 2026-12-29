@@ -6,7 +6,7 @@ import sqlite3
 from collections import defaultdict
 from typing import Final
 
-from ..models import EntityKind, EntityLink, MovieCard
+from ..models import EntityKind, EntityLink, MovieCard, RankingRow
 from .sql import ENTITY_TABLES
 
 CARD_COLUMNS: Final = """
@@ -14,6 +14,13 @@ CARD_COLUMNS: Final = """
     COALESCE(m.view_count, 0) AS view_count, COALESCE(m.favorite_count, 0) AS favorite_count,
     COALESCE(a.name, m.author_display_name, '') AS author_name, a.source_site_id AS author_id
 """
+ENTITY_STATS_COLUMNS: Final = """
+    COALESCE(s.total_views, 0) AS total_views,
+    COALESCE(s.total_favorites, 0) AS total_favorites,
+    COALESCE(s.popularity, 0) AS popularity,
+    COALESCE(s.hot, 0.0) AS hot
+"""
+ENTITY_STATS_JOIN: Final = "LEFT JOIN entity_stats s ON s.kind = ? AND s.source_id = e.source_site_id"
 
 
 def load_relations(
@@ -60,3 +67,25 @@ def load_cards(
         )
         for row in rows
     ]
+
+
+def row_to_ranking(
+    row: sqlite3.Row,
+    *,
+    kind: EntityKind | None = None,
+    movie_count: int | None = None,
+) -> RankingRow:
+    """Map an ``entity_stats`` or facet query row to a :class:`RankingRow`."""
+
+    resolved_kind: EntityKind = row["kind"] if kind is None else kind
+    resolved_count = int(row["movie_count"]) if movie_count is None else movie_count
+    return RankingRow(
+        kind=resolved_kind,
+        source_id=int(row["source_id"]),
+        name=str(row["name"]),
+        movie_count=resolved_count,
+        total_views=int(row["total_views"]),
+        total_favorites=int(row["total_favorites"]),
+        popularity=int(row["popularity"]),
+        hot=float(row["hot"]),
+    )

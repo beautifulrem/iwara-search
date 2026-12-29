@@ -661,3 +661,154 @@ def test_mixed_cjk_ascii_2char_queries_disjunctive_facets_and_inode_pool(tmp_pat
             pool.get()
     finally:
         pool.close()
+
+
+def test_row_to_ranking_maps_entity_stats_and_facet_overrides() -> None:
+    from search_iwara.models import RankingRow
+    from search_iwara.storage.mappers import row_to_ranking
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    try:
+        stats_row = conn.execute(
+            """
+            SELECT 'tags' AS kind, '42' AS source_id, 123 AS name, '7' AS movie_count,
+                   '1000' AS total_views, '25' AS total_favorites, '2250' AS popularity, 12 AS hot
+            """
+        ).fetchone()
+        mapped_stats = row_to_ranking(stats_row)
+        assert mapped_stats == RankingRow(
+            kind="tags",
+            source_id=42,
+            name="123",
+            movie_count=7,
+            total_views=1000,
+            total_favorites=25,
+            popularity=2250,
+            hot=12.0,
+        )
+        assert isinstance(mapped_stats.source_id, int)
+        assert isinstance(mapped_stats.name, str)
+        assert isinstance(mapped_stats.movie_count, int)
+        assert isinstance(mapped_stats.hot, float)
+
+        facet_row = conn.execute(
+            """
+            SELECT 99 AS source_id, 'Kuro' AS name,
+                   0 AS total_views, 0 AS total_favorites, 0 AS popularity, 0.0 AS hot
+            """
+        ).fetchone()
+        mapped_facet = row_to_ranking(facet_row, kind="authors", movie_count=3)
+        assert mapped_facet == RankingRow(
+            kind="authors",
+            source_id=99,
+            name="Kuro",
+            movie_count=3,
+            total_views=0,
+            total_favorites=0,
+            popularity=0,
+            hot=0.0,
+        )
+        assert isinstance(mapped_facet.hot, float)
+    finally:
+        conn.close()
+
+
+def test_facets_and_rankings_shared_mapper_defaults_and_pagination(store: CrawlStore) -> None:
+    seed(
+        store,
+        (
+            make_detail(
+                201,
+                title="Starlight Stage",
+                author=(10, "Author Alpha"),
+                tags=[(1, "4K"), (2, "Dance")],
+                origins=[(30, "Origin One")],
+                characters=[(40, "Char One")],
+                views=500,
+                favorites=10,
+            ),
+            make_detail(
+                202,
+                title="Starlight Encore",
+                author=(10, "Author Alpha"),
+                tags=[(1, "4K"), (3, "60fps")],
+                origins=[(30, "Origin One")],
+                characters=[(41, "Char Two")],
+                views=200,
+                favorites=4,
+            ),
+            make_detail(
+                203,
+                title="Starlight Solo",
+                author=(20, "Author Beta"),
+                tags=[(2, "Dance")],
+                origins=[(31, "Origin Two")],
+                characters=[(40, "Char One")],
+                views=1000,
+                favorites=20,
+            ),
+            make_detail(
+                204,
+                title="Quiet Waltz",
+                author=(30, "Author Gamma"),
+                tags=[(4, "Ambient")],
+                origins=[(32, "Origin Three")],
+                characters=[(42, "Char Three")],
+                views=50,
+                favorites=1,
+            ),
+        ),
+    )
+
+    search = SearchStore(store.conn)
+    rankings = RankingStore(store.conn)
+
+    # Pinned facets (deduplicated from top candidates + zero-count pinned item) & author/non-author facets
+    facets, sampled = search.facet_counts(
+        SearchFilters(q="Starlight"),
+        limit=5,
+        pinned={"authors": [20, 30], "tags": [3, 4]},
+    )
+    assert sampled is False
+    assert [(r.source_id, r.name, r.movie_count) for r in facets["authors"]] == [
+        (20, "Author Beta", 1),
+        (30, "Author Gamma", 0),
+        (10, "Author Alpha", 2),
+    ]
+    assert [(r.source_id, r.name, r.movie_count) for r in facets["tags"]] == [
+        (3, "60fps", 1),
+        (4, "Ambient", 0),
+        (2, "Dance", 2),
+        (1, "4K", 2),
+    ]
+    assert facets["tags"][3].total_views == 700
+    assert facets["tags"][3].total_favorites == 14
+    assert facets["tags"][3].popularity == 700 + 14 * 50
+
+    # Missing entity_stats rows fall back to COALESCE defaults (0 ints and 0.0 float) across all facet paths
+    store.conn.execute("DELETE FROM entity_stats")
+    facets_missing, _ = search.facet_counts(
+        SearchFilters(q="Starlight"),
+        limit=5,
+        pinned={"authors": [30], "tags": [4]},
+    )
+    for kind in ("authors", "tags", "origins", "characters"):
+        assert facets_missing[kind]
+        for row in facets_missing[kind]:
+            assert row.kind == kind
+            assert row.total_views == 0
+            assert row.total_favorites == 0
+            assert row.popularity == 0
+            assert row.hot == 0.0
+            assert isinstance(row.hot, float)
+
+    # RankingStore.top pagination & sorting via shared mapper
+    store.refresh_derived(full=True)
+    all_authors = rankings.top("authors", limit=10, sort="popularity")
+    assert [r.source_id for r in all_authors] == [20, 10, 30]
+    page1 = rankings.top("authors", limit=2, offset=0, sort="popularity")
+    page2 = rankings.top("authors", limit=2, offset=2, sort="popularity")
+    assert page1 == all_authors[:2]
+    assert page2 == all_authors[2:]
+    assert rankings.top("authors", limit=10, sort="movies")[0].source_id == 10

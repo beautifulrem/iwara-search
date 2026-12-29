@@ -2130,7 +2130,7 @@
   }
   .taxonomy__row {
     display: grid;
-    grid-template-columns: 5.75rem minmax(0, 1fr);
+    grid-template-columns: minmax(5.75rem, max-content) minmax(0, 1fr);
     align-items: baseline;
     gap: var(--space-3);
     padding-block: 0.625rem;
@@ -2152,8 +2152,9 @@
 
   .tax-chip {
     display: inline-flex;
-    align-items: center;
+    align-items: stretch;
     min-inline-size: 0;
+    max-inline-size: 100%;
     border: 1px solid var(--border-strong);
     border-radius: var(--radius-sm);
     background: var(--surface);
@@ -2175,15 +2176,20 @@
     }
   }
   .tax-chip__name {
+    flex: 1 1 auto;
     display: inline-flex;
     align-items: center;
-    justify-content: center;
+    justify-content: flex-start;
     min-inline-size: 1.5rem;
     min-block-size: 1.625rem;
+    padding-block: 0.25rem;
     padding-inline: 0.55rem;
     color: var(--text);
     font-size: var(--fs-xs);
     font-weight: 550;
+    line-height: 1.35;
+    text-align: start;
+    overflow-wrap: anywhere;
 
     &:hover { background: var(--accent-soft); color: var(--accent-ink); }
   }
@@ -2195,16 +2201,19 @@
     & .tax-chip__name {
       min-inline-size: 0;
       min-block-size: 0;
+      padding-block: 0;
       padding-inline: 0;
       font-weight: 600;
     }
     & .tax-chip__name:hover { background: none; color: var(--text); }
   }
   .tax-chip__op {
+    flex: none;
+    align-self: stretch;
     display: grid;
     place-items: center;
     inline-size: 1.625rem;
-    block-size: 1.625rem;
+    min-block-size: 1.625rem;
     border-inline-start: 1px solid var(--border);
     color: var(--text-muted);
     transition: background var(--dur-fast), color var(--dur-fast);
@@ -2228,7 +2237,7 @@
   }
   @media (pointer: coarse) {
     .tax-chip:not(.is-static) .tax-chip__name { min-inline-size: 2.75rem; min-block-size: 2.75rem; padding-inline: 0.75rem; }
-    .tax-chip__op { inline-size: 2.75rem; block-size: 2.75rem; }
+    .tax-chip__op { inline-size: 2.75rem; min-block-size: 2.75rem; }
   }
 
   .detail__footnote {
@@ -2296,7 +2305,7 @@
 
   @media (max-width: 39.99rem) {
     .detail__actions .btn { flex: 1 1 100%; }
-    .taxonomy__row { grid-template-columns: 4.75rem minmax(0, 1fr); align-items: start; gap: var(--space-2); padding-block: 0.4rem; }
+    .taxonomy__row { grid-template-columns: minmax(0, 1fr); align-items: start; gap: 0.375rem; padding-block: 0.5rem; }
   }
 
   /* ---- rankings directory, search & multi-metric sort ---- */

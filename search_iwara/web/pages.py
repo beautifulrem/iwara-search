@@ -128,7 +128,7 @@ def _field_operator_and_tone(name: str) -> tuple[str, FilterTone]:
 
 
 def _filter_groups(
-    filters: SearchFilters, selected: dict[str, list[EntityLink]], unmatched: dict[str, list[str]]
+    selected: dict[str, list[EntityLink]], unmatched: dict[str, list[str]]
 ) -> list[FilterGroup]:
     return [
         {
@@ -497,7 +497,7 @@ def index(
         "results": result,
         "query": query,
         "empty_database": empty_db,
-        "filter_groups": _filter_groups(filters, selected, unmatched),
+        "filter_groups": _filter_groups(selected, unmatched),
         "active_filters": active_chips,
         "active_filter_count": len(active_chips),
         "clear_filters_href": search_href({}, q=filters.q or None, sort=query.get("sort")),

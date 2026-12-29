@@ -91,7 +91,6 @@
 "filter.group.origin" = "原作"
 "filter.group.tag" = "标签"
 "filter.group.metrics" = "时间与热度"
-"filter.keyword.label" = "关键词"
 "filter.keyword.mode" = "多个关键词的匹配方式"
 "filter.keyword.mode_all" = "全部包含"
 "filter.keyword.mode_any" = "包含任一"

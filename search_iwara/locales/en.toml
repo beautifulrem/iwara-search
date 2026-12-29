@@ -91,7 +91,6 @@
 "filter.group.origin" = "Origins"
 "filter.group.tag" = "Tags"
 "filter.group.metrics" = "Date & popularity"
-"filter.keyword.label" = "Keywords"
 "filter.keyword.mode" = "How to match multiple keywords"
 "filter.keyword.mode_all" = "Match all"
 "filter.keyword.mode_any" = "Match any"
