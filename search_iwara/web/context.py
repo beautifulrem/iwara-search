@@ -11,7 +11,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Annotated, Any, Final, Literal, NotRequired, TypedDict, TypeVar, cast
+from typing import Annotated, Final, Literal, NotRequired, TypedDict, TypeVar, cast
 
 from fastapi import Depends, Request
 from fastapi.responses import Response
@@ -69,10 +69,6 @@ class TTLCache:
             self._items = {k: v for k, v in self._items.items() if now - v[0] < self.ttl}
             self._items[key] = (now, value)
         return value
-
-    def clear(self) -> None:
-        with self._lock:
-            self._items.clear()
 
 
 @dataclass(frozen=True, slots=True)
@@ -459,7 +455,3 @@ def base_context(
         "dataset": dataset_status(state, rankings) if rankings is not None else None,
         "entity_search_param": ENTITY_SEARCH_PARAM,
     }
-
-
-def as_template_context(context: BaseContext) -> dict[str, Any]:
-    return dict(context)
