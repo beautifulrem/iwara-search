@@ -78,12 +78,12 @@ Queries of 3+ characters use trigram substring matching, and 1–2 character CJK
 
 ### `/readyz` returns `503` with schema mismatch (or rolling back a release)
 
-The database file was opened against an unmigrated or newer schema version. Run `search-iwara db migrate` using the current application release (downgrading a newer schema in place is refused safely without modifying the database).
+The database file was opened against an unmigrated or newer schema version. For an older schema, back up the database and run `search-iwara db migrate` with the target release. If the schema is newer than the application, install a compatible build. The migration command refuses an in-place downgrade, though opening a writable connection can still change SQLite’s journal mode.
 
 If you intentionally roll back from `v0.3.0` (Schema v5) to `v0.2.2` (Schema v4):
 
-- Restore a Schema v4 `.sqlite3` backup taken before upgrading (see [docs/linux-deploy.md](linux-deploy.md#backups--restore)).
-- Remove or archive any newer `.sqlite3.gz` snapshots from the backup directory, because `v0.2.2` backup rotation only matches `*.sqlite3` and will otherwise leave `.sqlite3.gz` files behind indefinitely.
+- Stop all database users and timers. Switch the application, dependencies and service units to v0.2.2 and restore a verified Schema v4 backup before starting any services. Starting v0.3.0 would migrate the restored database back to v5. See [Backups & Restore](linux-deploy.md#backups--restore).
+- Archive any newer `.sqlite3.gz` snapshots from the backup directory, because `v0.2.2` backup rotation only matches `*.sqlite3` and will otherwise leave `.sqlite3.gz` files behind indefinitely.
 
 ### `systemd` service fails with `226/NAMESPACE` or `nginx` `403` on `/static/`
 

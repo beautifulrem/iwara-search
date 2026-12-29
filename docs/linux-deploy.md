@@ -184,6 +184,15 @@ promtool check rules /etc/prometheus/rules/search-iwara-alerts.yml
 
 `search-iwara-backup.timer` runs daily at `04:00` (`+0`–`30 min` jitter) using SQLite's online backup API, verifies `PRAGMA quick_check` and free disk headroom before writing, and rotates older snapshots.
 
+> [!IMPORTANT]
+> **Rolling back from v0.3.0 to v0.2.2** requires a pre-upgrade Schema v4 snapshot.
+> Stop the web service, both sync and backup timers, and any running sync and backup jobs.
+> Keep them stopped while switching to the v0.2.2 code, dependencies and service definitions
+> and restoring the verified v4 snapshot. Reload systemd after changing the units.
+> Before restarting anything, confirm that the service points to v0.2.2. The v0.3.0 web
+> unit runs migrations at startup and would immediately upgrade the restored database to v5.
+> Archive newer compressed snapshots separately because v0.2.2 rotates only `*.sqlite3` files.
+
 Restore procedure on a `systemd` host (for `.sqlite3.gz`; copy directly if uncompressed `.sqlite3`):
 
 ```bash
@@ -194,8 +203,5 @@ sudo chmod 0640 /opt/search-iwara/data/oreno3d.sqlite3
 sudo rm -f /opt/search-iwara/data/oreno3d.sqlite3-wal /opt/search-iwara/data/oreno3d.sqlite3-shm
 sudo systemctl start search-iwara-web.service search-iwara-sync.timer
 ```
-
-> [!NOTE]
-> **Rolling back from `v0.3.0` (Schema v5) to `v0.2.2` (Schema v4):** Restore a Schema v4 `.sqlite3` backup rather than opening a Schema v5 database with `v0.2.2`, and remove or archive newer `.sqlite3.gz` files from the backup directory so `v0.2.2`'s `*.sqlite3` rotation does not leave them unrotated.
 
 For common deployment issues, see [docs/troubleshooting.md](troubleshooting.md).

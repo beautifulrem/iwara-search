@@ -378,7 +378,6 @@ def db_migrate(db_path: DbPathOption = None) -> None:
                 connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     except SchemaVersionError as exc:
         logger.error("%s", exc)
-        typer.echo(str(exc), err=True)
         raise typer.Exit(EXIT_FAILURES) from exc
     finally:
         connection.close()

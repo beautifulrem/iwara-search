@@ -86,7 +86,7 @@ def test_db_migrate_schema_mismatch_exits_cleanly_without_modifying_db(tmp_path:
     assert f"v{future}" in result.stderr
     assert f"v{SCHEMA_VERSION}" in result.stderr
     assert "upgrade search-iwara" in result.stderr
-    assert "restore a backup" in result.stderr
+    assert result.stderr.count("restore a backup") == 1
     assert hashlib.sha256(db.read_bytes()).hexdigest() == before_sha256
 
 
