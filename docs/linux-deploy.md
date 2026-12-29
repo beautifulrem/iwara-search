@@ -259,7 +259,12 @@ stage, db, expected_schema = Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[
 if not stage.is_file() or stage.stat().st_size == 0:
     raise SystemExit("staged backup is empty")
 
-required = {"movies", "authors", "tags", "origins", "characters", "crawl_state", "app_meta"}
+required = {
+    "movies", "authors", "tags", "origins", "characters",
+    "movie_tags", "movie_origins", "movie_characters",
+    "movie_search", "movie_search_short", "entity_stats",
+    "crawl_state", "crawl_errors", "sync_runs", "app_meta",
+}
 with contextlib.closing(sqlite3.connect(f"{stage.resolve().as_uri()}?mode=ro", uri=True)) as conn:
     qc = conn.execute("PRAGMA quick_check").fetchall()
     if qc != [("ok",)]:
@@ -357,7 +362,12 @@ stage, db, expected_schema = Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[
 if not stage.is_file() or stage.stat().st_size == 0:
     raise SystemExit("staged backup is empty")
 
-required = {"movies", "authors", "tags", "origins", "characters", "crawl_state", "app_meta"}
+required = {
+    "movies", "authors", "tags", "origins", "characters",
+    "movie_tags", "movie_origins", "movie_characters",
+    "movie_search", "movie_search_short", "entity_stats",
+    "crawl_state", "crawl_errors", "sync_runs", "app_meta",
+}
 with contextlib.closing(sqlite3.connect(f"{stage.resolve().as_uri()}?mode=ro", uri=True)) as conn:
     qc = conn.execute("PRAGMA quick_check").fetchall()
     if qc != [("ok",)]:
