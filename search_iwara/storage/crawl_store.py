@@ -204,12 +204,14 @@ class CrawlStore:
             or row["view_count"] != item.view_count
             or row["favorite_count"] != item.favorite_count
         )
+        detail_fetched_at = None if row["status"] == "missing" else row["detail_fetched_at"]
         self.conn.execute(
             """
             UPDATE movies
             SET oreno3d_url = ?, title = ?, author_display_name = ?,
                 thumbnail_url = COALESCE(?, thumbnail_url),
-                view_count = ?, favorite_count = ?, list_seen_at = ?, updated_at = ?
+                view_count = ?, favorite_count = ?, list_seen_at = ?, detail_fetched_at = ?,
+                updated_at = ?
             WHERE id = ?
             """,
             (
@@ -220,6 +222,7 @@ class CrawlStore:
                 item.view_count,
                 item.favorite_count,
                 now,
+                detail_fetched_at,
                 now,
                 movie_id,
             ),
@@ -469,11 +472,13 @@ class CrawlStore:
         )
         return attempts
 
-    def clear_error(self, *, entity_type: str, entity_id: str, operation: str) -> None:
-        self.conn.execute(
+    def clear_error(self, *, entity_type: str, entity_id: str, operation: str) -> bool:
+        """Return whether this operation repaired a previously recorded failure."""
+        cursor = self.conn.execute(
             "DELETE FROM crawl_errors WHERE entity_type = ? AND entity_id = ? AND operation = ?",
             (entity_type, entity_id, operation),
         )
+        return cursor.rowcount > 0
 
     def set_state(self, key: str, value: str | int) -> None:
         self.conn.execute(
@@ -526,6 +531,41 @@ class CrawlStore:
         ).fetchall()
         return [int(row["entity_id"]) for row in rows if ASCII_DIGITS_RE.fullmatch(str(row["entity_id"]))]
 
+    def retryable_failed_listing_pages(self, *, max_attempts: int, now: datetime | None = None) -> list[int]:
+        """Listing pages whose fetch failed, are due for a retry and haven't hit the cap."""
+
+        rows = self.conn.execute(
+            """
+            SELECT entity_id
+            FROM crawl_errors
+            WHERE entity_type = 'listing' AND operation = 'list'
+              AND attempts < ? AND (next_retry_at IS NULL OR next_retry_at <= ?)
+            ORDER BY CAST(entity_id AS INTEGER) ASC
+            """,
+            (max_attempts, _iso(now or datetime.now(UTC))),
+        ).fetchall()
+        return [
+            int(row["entity_id"])
+            for row in rows
+            if ASCII_DIGITS_RE.fullmatch(str(row["entity_id"])) and int(row["entity_id"]) >= 1
+        ]
+
+    def failed_listing_pages(self) -> set[int]:
+        """All listing pages with an outstanding fetch error (due, backed off, or capped)."""
+
+        rows = self.conn.execute(
+            """
+            SELECT entity_id
+            FROM crawl_errors
+            WHERE entity_type = 'listing' AND operation = 'list'
+            """
+        ).fetchall()
+        return {
+            int(row["entity_id"])
+            for row in rows
+            if ASCII_DIGITS_RE.fullmatch(str(row["entity_id"])) and int(row["entity_id"]) >= 1
+        }
+
     def movies_missing_detail(self) -> list[int]:
         rows = self.conn.execute(
             """
@@ -533,6 +573,47 @@ class CrawlStore:
             WHERE status = 'active' AND detail_fetched_at IS NULL
             ORDER BY source_site_id DESC
             """
+        ).fetchall()
+        return [int(row["source_site_id"]) for row in rows]
+
+    def without_detail_errors(self, source_ids: list[int]) -> list[int]:
+        """Keep listing order, deferring recorded failures to the retry queue."""
+
+        if not source_ids:
+            return []
+        placeholders = ", ".join("?" * len(source_ids))
+        rows = self.conn.execute(
+            f"""
+            SELECT entity_id FROM crawl_errors
+            WHERE entity_type = 'movie' AND operation = 'detail'
+              AND entity_id IN ({placeholders})
+            """,
+            [str(source_id) for source_id in source_ids],
+        )
+        failed = {row["entity_id"] for row in rows}
+        return [source_id for source_id in source_ids if str(source_id) not in failed]
+
+    def pending_detail_ids(self, *, limit: int) -> list[int]:
+        """Active or re-listed missing movies needing detail fetch with no recorded detail error."""
+
+        if limit <= 0:
+            return []
+        rows = self.conn.execute(
+            """
+            SELECT m.source_site_id
+            FROM movies m
+            WHERE m.status IN ('active', 'missing')
+              AND m.detail_fetched_at IS NULL
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM crawl_errors ce
+                  WHERE ce.entity_type = 'movie' AND ce.operation = 'detail'
+                    AND ce.entity_id = CAST(m.source_site_id AS TEXT)
+              )
+            ORDER BY m.list_seen_at ASC, m.source_site_id ASC
+            LIMIT ?
+            """,
+            (limit,),
         ).fetchall()
         return [int(row["source_site_id"]) for row in rows]
 
