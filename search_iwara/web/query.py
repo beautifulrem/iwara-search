@@ -33,8 +33,13 @@ SORT_ALIASES: Final[dict[str, SortMode]] = {
     "hot": "hot_desc",
     "popularity": "popularity_desc",
     "latest": "published_desc",
+    "latest_desc": "published_desc",
+    "latest_asc": "published_asc",
     "favorites": "favorites_desc",
     "views": "views_desc",
+}
+RANKING_SORT_ALIASES: Final[dict[str, RankingSort]] = {
+    "count": "movies",
 }
 
 IdList = Annotated[str, Field(max_length=MAX_IDS_PER_FILTER * 12)]
@@ -143,4 +148,5 @@ class RankingParams(BaseModel):
     @field_validator("sort", mode="before")
     @classmethod
     def _sort(cls, value: Any) -> Any:
+        value = RANKING_SORT_ALIASES.get(value, value)
         return value if value in RANKING_SORTS else DEFAULT_RANKING_SORT

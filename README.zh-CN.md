@@ -126,7 +126,7 @@ sudo /opt/search-iwara/deploy/linux/install.sh --server-name search.example.com 
 <details>
 <summary><b>URL 查询参数与检索示例</b></summary>
 
-所有搜索状态均编码在 `/` 的查询参数中；实体目录页（`/characters`、`/authors`、`/tags`、`/origins`、`/categories`）同样支持 `?q=<名称>` 与 `?sort=hot|popularity|count|favorites|views`。
+所有搜索状态均编码在 `/` 的查询参数中；实体目录页（`/characters`、`/authors`、`/tags`、`/origins`、`/categories`）同样支持 `?q=<名称>` 与 `?sort=hot|popularity|movies|favorites|views`。
 
 | 维度 | 参数 |
 |---|---|
@@ -134,7 +134,7 @@ sudo /opt/search-iwara/deploy/linux/install.sh --server-name search.example.com 
 | 作者 / 角色 / 原作 | `author_any`、`author_not`、`character_any`、`character_not`、`origin_any`、`origin_not` |
 | 标签布尔逻辑 | `tag_all`（必须同时包含）、`tag_any`（命中任一）、`tag_not`（排除指定标签） |
 | 区间范围 | `published_from`、`published_to`（`YYYY-MM-DD`）、`min_views`、`max_views`、`min_favorites`、`max_favorites` |
-| 排序与分页 | `sort=hot\|popularity\|favorites\|latest\|views`（及 `*_desc` / `*_asc`）、`page`、`lang=zh-Hans\|ja\|en` |
+| 排序与分页 | `sort=hot\|popularity\|favorites\|latest\|views`（简写）或 `published_desc\|published_asc\|favorites_desc\|favorites_asc\|views_desc\|views_asc\|hot_desc\|popularity_desc`、`page`、`lang=zh-Hans\|ja\|en` |
 
 实体参数使用逗号分隔的源站数字 ID（单参数最多 20 个）：
 
