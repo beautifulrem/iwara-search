@@ -795,3 +795,112 @@ def test_filter_sheet_defaults_and_title_mode_gating(client: TestClient) -> None
     assert "active-filters" in multi
     assert "Match any" in multi
     assert "title_mode=any" in multi.split('rel="canonical"')[1].split(">")[0]
+
+
+def test_empty_state_one_click_keyword_relaxation_and_contextual_tips(client: TestClient) -> None:
+    import html as html_lib
+    from urllib.parse import parse_qs, urlsplit
+
+    def empty_state_block(page_html: str) -> str:
+        match = re.search(
+            r'<div class="empty-state">.*?</div>\s*</section>',
+            page_html,
+            re.DOTALL,
+        )
+        assert match is not None
+        return match.group(0)
+
+    # 1. Multi-token strict zero-result search with active filters + sort:
+    #    offers one-click title_mode=any primary CTA preserving active filters & sort,
+    #    demotes "Clear all filters" to secondary, and renders all contextual tips.
+    multi_strict = assert_html(
+        client.get(
+            "/",
+            params={"lang": "en", "q": "sunrise dance", "author_any": "11", "sort": "hot_desc"},
+        )
+    )
+    multi_empty = empty_state_block(multi_strict)
+    assert "No matching videos" in multi_empty
+    assert "Shorter keywords match more easily" in multi_empty
+    assert "Switch keyword matching to “any” in the filters." in multi_empty
+    assert "Remove exclusions or widen the date and popularity ranges." in multi_empty
+
+    match_any = re.search(
+        r'<a class="btn btn--primary" href="([^"]+)">Match any keyword</a>',
+        multi_empty,
+    )
+    assert match_any is not None
+    relax_href = html_lib.unescape(match_any.group(1))
+    parsed = urlsplit(relax_href)
+    assert parsed.path == "/"
+    assert parse_qs(parsed.query) == {
+        "q": ["sunrise dance"],
+        "title_mode": ["any"],
+        "author_any": ["11"],
+        "sort": ["hot_desc"],
+    }
+
+    assert re.search(
+        r'<a class="btn btn--secondary" href="[^"]+">Clear all filters</a>',
+        multi_empty,
+    )
+
+    # Following relax_title_mode_href returns matching videos while preserving filters & sort.
+    relaxed = assert_html(client.get(relax_href))
+    assert "sunrise yelan mix" in relaxed
+    assert "sunset yelan dance" in relaxed
+    assert "Author Eleven" in relaxed
+    assert "No matching videos" not in relaxed
+
+    # 2. Single-token zero-result search without active filters:
+    #    hides tip_any, tip_filters, match_any, and Clear all filters inside .empty-state.
+    single_plain = empty_state_block(
+        assert_html(client.get("/", params={"lang": "en", "q": "nonexistenttoken"}))
+    )
+    assert "No matching videos" in single_plain
+    assert "Shorter keywords match more easily" in single_plain
+    assert "Switch keyword matching to “any” in the filters." not in single_plain
+    assert "Remove exclusions or widen the date and popularity ranges." not in single_plain
+    assert "Match any keyword" not in single_plain
+    assert "Clear all filters" not in single_plain
+
+    # 3. Single-token zero-result search with active filters:
+    #    shows tip_filters and keeps Clear all filters as btn--primary, while hiding tip_any & match_any.
+    single_filtered = empty_state_block(
+        assert_html(client.get("/", params={"lang": "en", "q": "nonexistenttoken", "author_any": "11"}))
+    )
+    assert "No matching videos" in single_filtered
+    assert "Shorter keywords match more easily" in single_filtered
+    assert "Switch keyword matching to “any” in the filters." not in single_filtered
+    assert "Remove exclusions or widen the date and popularity ranges." in single_filtered
+    assert "Match any keyword" not in single_filtered
+    assert re.search(
+        r'<a class="btn btn--primary" href="[^"]+">Clear all filters</a>',
+        single_filtered,
+    )
+
+    # 4. Already-relaxed title_mode=any multi-token zero-result search:
+    #    hides tip_any and match_any, keeps tip_filters and primary Clear all filters.
+    already_any = empty_state_block(
+        assert_html(client.get("/", params={"lang": "en", "q": "nomatch1 nomatch2", "title_mode": "any"}))
+    )
+    assert "No matching videos" in already_any
+    assert "Shorter keywords match more easily" in already_any
+    assert "Switch keyword matching to “any” in the filters." not in already_any
+    assert "Remove exclusions or widen the date and popularity ranges." in already_any
+    assert "Match any keyword" not in already_any
+    assert re.search(
+        r'<a class="btn btn--primary" href="[^"]+">Clear all filters</a>',
+        already_any,
+    )
+
+    # 5. Localized match_any labels render across all supported languages.
+    for lang, expected_label in (
+        ("en", "Match any keyword"),
+        ("zh-Hans", "匹配任一关键词"),
+        ("ja", "いずれかのキーワードで検索"),
+    ):
+        localized = empty_state_block(
+            assert_html(client.get("/", params={"lang": lang, "q": "sunrise dance"}))
+        )
+        assert f">{expected_label}</a>" in localized

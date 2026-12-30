@@ -253,6 +253,7 @@ class IndexContext(BaseContext):
     active_filters: list[ActiveFilter]
     active_filter_count: int
     clear_filters_href: str
+    relax_title_mode_href: str | None
     quick_sorts: list[SortLink]
     sort_options: list[SortLink]
     pagination: Pagination
