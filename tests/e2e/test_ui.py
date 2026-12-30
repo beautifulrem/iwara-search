@@ -1030,3 +1030,61 @@ def test_filter_sheet_cancel_after_history_back(page: Page, app_url: str) -> Non
     expect(dialog).to_be_hidden()
     opener.click()
     expect(minimum).to_have_value("123")
+
+
+@pytest.mark.parametrize(
+    ("lang", "empty_text"),
+    [
+        ("en", "No matching videos"),
+        ("zh-Hans", "没有找到匹配的视频"),
+    ],
+)
+def test_422_header_search_keyboard_recovery(page: Page, app_url: str, lang: str, empty_text: str) -> None:
+    # Establish the user's language cookie on a normal page first.
+    goto(page, f"{app_url}/?lang={lang}")
+
+    # 1. Recover from HTTP 422 to matching results using keyboard only (no "Back to home" click).
+    response = page.goto(f"{app_url}/?lang={lang}&min_views={'1' * 25}")
+    assert response is not None
+    assert response.status == 422
+    wait_ready(page)
+    expect(page.locator('form[role="search"] input[type="hidden"]')).to_have_count(0)
+    expect(page.locator("#site-search")).to_have_value("")
+    expect(page.locator('form[role="search"] .search__scope')).to_have_count(0)
+
+    page.keyboard.press("/")
+    expect(page.locator("#site-search")).to_be_focused()
+    with page.expect_response(
+        lambda res: res.url.startswith(f"{app_url}/?") and "q=yelan" in res.url
+    ) as res_info:
+        page.keyboard.type("yelan")
+        page.keyboard.press("Enter")
+    assert res_info.value.status == 200
+    page.wait_for_url("**q=yelan**")
+    page.wait_for_load_state("load")
+    wait_ready(page)
+    assert "min_views" not in page.url
+    expect(page.get_by_text("sunrise yelan mix")).to_be_visible()
+
+    # 2. Recover from HTTP 422 to an empty-state query in the same language.
+    response = page.goto(f"{app_url}/?lang={lang}&published_from=2026-04-010")
+    assert response is not None
+    assert response.status == 422
+    wait_ready(page)
+    expect(page.locator('form[role="search"] input[type="hidden"]')).to_have_count(0)
+    expect(page.locator("#site-search")).to_have_value("")
+    expect(page.locator('form[role="search"] .search__scope')).to_have_count(0)
+
+    page.keyboard.press("/")
+    expect(page.locator("#site-search")).to_be_focused()
+    with page.expect_response(
+        lambda res: res.url.startswith(f"{app_url}/?") and "q=no-such-video-xyz" in res.url
+    ) as empty_res_info:
+        page.keyboard.type("no-such-video-xyz")
+        page.keyboard.press("Enter")
+    assert empty_res_info.value.status == 200
+    page.wait_for_url("**q=no-such-video-xyz**")
+    page.wait_for_load_state("load")
+    wait_ready(page)
+    assert "published_from" not in page.url
+    expect(page.get_by_text(empty_text)).to_be_visible()

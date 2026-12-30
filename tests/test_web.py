@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
@@ -91,6 +92,48 @@ def test_hostile_or_malformed_input_never_errors(client: TestClient) -> None:
         assert client.get("/", params=params).status_code == 200, params
 
 
+class _HeaderSearchParser(HTMLParser):
+    """Extract inputs and scope/clear controls from ``<form role="search">``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._in_search_form = False
+        self.query_value: str | None = None
+        self.hidden_inputs: dict[str, str] = {}
+        self.has_scope_badge = False
+        self.has_clear_link = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = dict(attrs)
+        if tag == "form" and attr_map.get("role") == "search":
+            self._in_search_form = True
+            return
+        if not self._in_search_form:
+            return
+        classes = set((attr_map.get("class") or "").split())
+        if tag == "input":
+            if attr_map.get("id") == "site-search":
+                self.query_value = attr_map.get("value") or ""
+            elif attr_map.get("type") == "hidden":
+                name = attr_map.get("name") or ""
+                self.hidden_inputs[name] = attr_map.get("value") or ""
+        elif "search__scope" in classes:
+            self.has_scope_badge = True
+        elif "search__clear" in classes:
+            self.has_clear_link = True
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "form" and self._in_search_form:
+            self._in_search_form = False
+
+
+def _parse_header_search(html: str) -> _HeaderSearchParser:
+    parser = _HeaderSearchParser()
+    parser.feed(html)
+    assert parser.query_value is not None, "header search input #site-search not found"
+    return parser
+
+
 @pytest.mark.parametrize(
     "params",
     [
@@ -99,11 +142,44 @@ def test_hostile_or_malformed_input_never_errors(client: TestClient) -> None:
         {"page": "0"},
         {"page": "99999999999999999999"},
         {"tag_all": ",".join(["1"] * 200)},
+        {"min_views": "1" * 25},
+        {"published_from": "2026-04-010"},
     ],
 )
-def test_structural_limits_return_html_422(client: TestClient, params: dict[str, str]) -> None:
-    html = assert_html(client.get("/", params=params), 422)
+@pytest.mark.parametrize(
+    ("lang", "empty_text"),
+    [
+        ("en", "No matching videos"),
+        ("zh-Hans", "没有找到匹配的视频"),
+    ],
+)
+def test_structural_limits_return_html_422(
+    client: TestClient, params: dict[str, str], lang: str, empty_text: str
+) -> None:
+    html = assert_html(client.get("/", params={**params, "lang": lang}), 422)
     assert "422" in html
+    header = _parse_header_search(html)
+    assert header.hidden_inputs == {}
+    assert header.query_value == ""
+    assert not header.has_scope_badge
+    assert not header.has_clear_link
+
+    # Submitting a valid keyword from the clean header search form recovers directly to HTTP 200.
+    recovered = assert_html(client.get("/", params={**header.hidden_inputs, "q": "yelan", "lang": lang}), 200)
+    assert "sunrise yelan mix" in recovered
+    empty_state = assert_html(
+        client.get("/", params={**header.hidden_inputs, "q": "no-such-video-xyz", "lang": lang}), 200
+    )
+    assert empty_text in empty_state
+
+
+def test_scoped_search_preserves_valid_header_hidden_and_scope_badge(client: TestClient) -> None:
+    html = assert_html(client.get("/", params={"q": "yelan", "tag_not": "31", "min_views": "10"}))
+    header = _parse_header_search(html)
+    assert header.query_value == "yelan"
+    assert header.hidden_inputs == {"tag_not": "31", "min_views": "10"}
+    assert header.has_scope_badge
+    assert header.has_clear_link
 
 
 def test_empty_database_shows_onboarding(store: CrawlStore, settings: Settings) -> None:
