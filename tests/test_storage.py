@@ -1030,3 +1030,108 @@ def test_connect_closes_handle_on_pragma_failure(tmp_path: Path, readonly: bool)
             opened.execute("SELECT 1")
     finally:
         opened.close()
+
+
+def test_range_index_facet_sampling_equivalence_fallback_and_tiebreak(
+    store: CrawlStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import search_iwara.storage.search_store as search_store_mod
+
+    details = []
+    # 12 active movies with varying favorites/views and ties in author counts across the sampled window.
+    for idx in range(1, 13):
+        author_id = ((idx - 1) % 4) + 1  # authors 1..4 each have 3 movies
+        details.append(
+            make_detail(
+                idx,
+                title=f"Range Movie {idx}",
+                author=(author_id, f"Author {author_id}"),
+                tags=[(1, "Common"), (10 + (idx % 3), f"Tag {idx % 3}")],
+                origins=[(20 + (idx % 2), f"Origin {idx % 2}")],
+                characters=[(30 + (idx % 3), f"Char {idx % 3}")],
+                published_at=f"2026-01-{idx:02d} 12:00",
+                views=idx * 100,
+                favorites=idx * 25,
+            )
+        )
+    # Include a movie with no author and high counts, plus a missing movie that must be excluded.
+    details.append(
+        make_detail(
+            13,
+            title="No Author Movie",
+            author=None,
+            tags=[(1, "Common")],
+            published_at="2026-01-13 12:00",
+            views=5000,
+            favorites=500,
+        )
+    )
+    details.append(
+        make_detail(
+            14,
+            title="Missing High Movie",
+            author=(9, "Ghost Author"),
+            tags=[(99, "Ghost Tag")],
+            published_at="2026-01-14 12:00",
+            views=9000,
+            favorites=900,
+        )
+    )
+    seed(store, tuple(details))
+    store.mark_movie_missing(14, "https://oreno3d.com/movies/14")
+    store.refresh_derived(full=True)
+
+    search = SearchStore(store.conn)
+
+    # Non-eligible filter shapes stay on the baseline path.
+    for ineligible in (
+        SearchFilters(min_favorites=100, sort="hot_desc"),
+        SearchFilters(min_favorites=100, q="Range"),
+        SearchFilters(min_favorites=100, published_from="2026-01-01"),
+        SearchFilters(min_favorites=100, max_favorites=500),
+        SearchFilters(min_favorites=100, tag_all=[1]),
+        SearchFilters(min_favorites=0),
+        SearchFilters(min_favorites=100, min_views=500),
+    ):
+        assert search._single_numeric_range_index(ineligible) is None
+
+    # Compare range-index path against baseline full scan across sorts, thresholds, and sample caps.
+    cases = [
+        SearchFilters(min_favorites=100, sort="published_desc"),
+        SearchFilters(min_favorites=100, sort="published_asc"),
+        SearchFilters(min_views=500, sort="published_desc"),
+        SearchFilters(min_views=500, sort="published_asc"),
+        SearchFilters(min_favorites=999_999, sort="published_desc"),  # zero matches short-circuit
+    ]
+    for flt in cases:
+        assert search._single_numeric_range_index(flt) is not None
+        for cap in (4, 20):
+            fast_sample = search._sample_facet_matches(flt, sample_cap=cap)
+            fast_facets = search.facet_counts(flt, limit=5, sample_cap=cap)
+
+            with monkeypatch.context() as mp:
+                mp.setattr(SearchStore, "_single_numeric_range_index", staticmethod(lambda _f: None))
+                base_sample = search._sample_facet_matches(flt, sample_cap=cap)
+                base_facets = search.facet_counts(flt, limit=5, sample_cap=cap)
+
+            assert fast_sample[0] == base_sample[0]
+            # Exact Counter key insertion order preserves tie-breaking in most_common().
+            assert list(fast_sample[1].items()) == list(base_sample[1].items())
+            assert fast_sample[2] == base_sample[2]
+            assert fast_facets == base_facets
+
+    # Fallback when probe count reaches RANGE_INDEX_SAMPLE_CAP.
+    flt = SearchFilters(min_favorites=100, sort="published_desc")
+    with monkeypatch.context() as mp:
+        mp.setattr(search_store_mod, "RANGE_INDEX_SAMPLE_CAP", 5)
+        range_spec = search._single_numeric_range_index(flt)
+        assert range_spec is not None
+        index_name, column, threshold = range_spec
+        assert (
+            search._sample_facet_matches_range_index(
+                flt, sample_cap=4, index_name=index_name, column=column, threshold=threshold
+            )
+            is None
+        )
+        fallback_facets = search.facet_counts(flt, limit=5, sample_cap=4)
+    assert fallback_facets == search.facet_counts(flt, limit=5, sample_cap=4)

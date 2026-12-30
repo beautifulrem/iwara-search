@@ -795,3 +795,101 @@ def test_filter_sheet_defaults_and_title_mode_gating(client: TestClient) -> None
     assert "active-filters" in multi
     assert "Match any" in multi
     assert "title_mode=any" in multi.split('rel="canonical"')[1].split(">")[0]
+
+
+def test_ttl_cache_lru_eviction_and_expiry(monkeypatch: pytest.MonkeyPatch) -> None:
+    from search_iwara.web import context as context_mod
+
+    clock = 100.0
+    monkeypatch.setattr(context_mod.time, "monotonic", lambda: clock)
+    cache = context_mod.TTLCache(ttl=10.0, max_entries=2)
+
+    calls: list[str] = []
+
+    def fetch(label: str) -> str:
+        calls.append(label)
+        return f"val:{label}"
+
+    assert cache.get_or_set("a", lambda: fetch("a1")) == "val:a1"
+    assert cache.get_or_set("b", lambda: fetch("b1")) == "val:b1"
+    # Touch "a" so "b" becomes least recently used.
+    assert cache.get_or_set("a", lambda: fetch("a2")) == "val:a1"
+    # Inserting "c" evicts "b" while keeping "a" and "c".
+    assert cache.get_or_set("c", lambda: fetch("c1")) == "val:c1"
+    assert cache.get_or_set("a", lambda: fetch("a3")) == "val:a1"
+    assert cache.get_or_set("b", lambda: fetch("b2")) == "val:b2"
+    assert calls == ["a1", "b1", "c1", "b2"]
+
+    # Advance past TTL: existing entries expire and are pruned on insert.
+    clock += 11.0
+    assert cache.get_or_set("a", lambda: fetch("a4")) == "val:a4"
+    assert calls == ["a1", "b1", "c1", "b2", "a4"]
+    assert list(cache._items) == ["a"]
+
+
+def test_filtered_facet_cache_hits_across_pagination_and_invalidates_on_data_change(
+    store: CrawlStore, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.factories import make_detail
+
+    seed(
+        store,
+        tuple(
+            make_detail(
+                i,
+                title=f"Popular Clip {i}",
+                author=(10 + (i % 3), f"Creator {i % 3}"),
+                tags=[(1, "Highlight"), (20 + (i % 2), f"Style {i % 2}")],
+                published_at=f"2026-02-{(i % 28) + 1:02d} 12:00",
+                views=1000 + i,
+                favorites=150 + i,
+            )
+            for i in range(1, 41)
+        ),
+    )
+
+    real_facet_counts = SearchStore.facet_counts
+    facet_calls = 0
+
+    def counted_facet_counts(self: SearchStore, *args: object, **kwargs: object) -> object:
+        nonlocal facet_calls
+        facet_calls += 1
+        return real_facet_counts(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(SearchStore, "facet_counts", counted_facet_counts)
+
+    with TestClient(create_app(settings)) as client:
+        page1 = assert_html(client.get("/", params={"min_favorites": "150", "lang": "en"}))
+        assert facet_calls == 1
+        assert "Creator 0" in page1
+
+        # Pagination reuses the cached filtered facets without recomputing facet_counts.
+        page2 = assert_html(client.get("/", params={"min_favorites": "150", "page": "2", "lang": "en"}))
+        assert facet_calls == 1
+        assert "Creator 0" in page2
+        assert client.head("/", params={"min_favorites": "150", "page": "2"}).status_code == 200
+        assert facet_calls == 1
+
+        # A distinct filter populates its own cache entry.
+        assert_html(client.get("/", params={"min_favorites": "180", "lang": "en"}))
+        assert facet_calls == 2
+
+        # A data mutation bumps data_version and invalidates cached filtered facets immediately.
+        store.apply_movie_detail(
+            make_detail(
+                999,
+                title="Fresh Breakout Clip",
+                author=(99, "Breakout Creator"),
+                tags=[(99, "Breakout Tag")],
+                published_at="2026-03-01 12:00",
+                views=9000,
+                favorites=900,
+            )
+        )
+        store.refresh_derived(full=False)
+
+        after_update = assert_html(
+            client.get("/", params={"min_favorites": "150", "page": "2", "lang": "en"})
+        )
+        assert facet_calls == 3
+        assert "Creator 0" in after_update

@@ -34,6 +34,7 @@ from .sql import ENTITY_TABLES, SORT_CLAUSES, active_movie_count
 MAX_QUERY_TOKENS: Final = 8
 TRIGRAM_MIN_LENGTH: Final = 3
 FACET_SAMPLE_CAP: Final = 2_000
+RANGE_INDEX_SAMPLE_CAP: Final = 20_000
 FACET_ORDER_KINDS: Final[tuple[EntityKind, ...]] = ("characters", "tags", "authors", "origins")
 TAG_COUNT_MAX_CANDIDATES: Final = 100_000
 FTS_HIGH_CARDINALITY_PROBE: Final = 2_000
@@ -630,9 +631,89 @@ class SearchStore:
 
     # --- dynamic facets ----------------------------------------------------------------------
 
+    @staticmethod
+    def _single_numeric_range_index(filters: SearchFilters) -> tuple[str, str, int] | None:
+        if filters.sort not in ("published_desc", "published_asc"):
+            return None
+        if split_query_tokens(filters.q):
+            return None
+        if filters.published_from or filters.published_to:
+            return None
+        if filters.max_favorites is not None or filters.max_views is not None:
+            return None
+        if any(getattr(filters, field_name) for field_name, _, _ in ENTITY_FILTERS):
+            return None
+        if filters.min_favorites is not None and filters.min_favorites > 0 and filters.min_views is None:
+            return "idx_movies_favorites", "favorite_count", filters.min_favorites
+        if filters.min_views is not None and filters.min_views > 0 and filters.min_favorites is None:
+            return "idx_movies_views", "view_count", filters.min_views
+        return None
+
+    def _sample_facet_matches_range_index(
+        self,
+        filters: SearchFilters,
+        *,
+        sample_cap: int,
+        index_name: str,
+        column: str,
+        threshold: int,
+    ) -> tuple[list[int], Counter[int], bool] | None:
+        direction = "ASC" if filters.sort == "published_asc" else "DESC"
+        with self._read_snapshot():
+            probe_count = int(
+                self.conn.execute(
+                    f"""
+                    SELECT COUNT(*) FROM (
+                        SELECT 1
+                        FROM movies INDEXED BY {index_name}
+                        WHERE status = 'active' AND {column} >= ?
+                        LIMIT ?
+                    )
+                    """,
+                    (threshold, RANGE_INDEX_SAMPLE_CAP),
+                ).fetchone()[0]
+            )
+            if probe_count == 0:
+                return [], Counter(), False
+            if probe_count >= RANGE_INDEX_SAMPLE_CAP:
+                return None
+            matched = self.conn.execute(
+                f"""
+                WITH top_ids AS (
+                    SELECT id, published_at, source_site_id
+                    FROM movies INDEXED BY {index_name}
+                    WHERE status = 'active' AND {column} >= ?
+                    ORDER BY published_at {direction}, source_site_id {direction}
+                    LIMIT ?
+                )
+                SELECT m.id, m.author_id
+                FROM top_ids
+                JOIN movies m ON m.id = top_ids.id
+                ORDER BY top_ids.published_at {direction}, top_ids.source_site_id {direction}
+                """,
+                (threshold, sample_cap + 1),
+            ).fetchall()
+        sampled = len(matched) > sample_cap
+        matched = matched[:sample_cap]
+        movie_ids = [int(r[0]) for r in matched]
+        author_counts = Counter(int(r[1]) for r in matched if r[1] is not None)
+        return movie_ids, author_counts, sampled
+
     def _sample_facet_matches(
         self, filters: SearchFilters, *, sample_cap: int
     ) -> tuple[list[int], Counter[int], bool]:
+        range_spec = self._single_numeric_range_index(filters)
+        if range_spec is not None:
+            index_name, column, threshold = range_spec
+            fast = self._sample_facet_matches_range_index(
+                filters,
+                sample_cap=sample_cap,
+                index_name=index_name,
+                column=column,
+                threshold=threshold,
+            )
+            if fast is not None:
+                return fast
         where_sql, params = self.build_where(filters)
         sort_sql = SORT_CLAUSES[filters.sort]
         matched = self.conn.execute(
@@ -794,17 +875,21 @@ class SearchStore:
             id_ph = ", ".join("?" * len(movie_ids))
             crows = self.conn.execute(
                 f"""
-                SELECT e.source_site_id AS source_id, e.name, COUNT(*) AS cnt,
+                WITH counts AS (
+                    SELECT rel.{column} AS entity_id, COUNT(*) AS cnt
+                    FROM {join_table} rel
+                    WHERE rel.movie_id IN ({id_ph})
+                    GROUP BY rel.{column}
+                )
+                SELECT e.source_site_id AS source_id, e.name, counts.cnt AS cnt,
                        {ENTITY_STATS_COLUMNS}
-                FROM {join_table} rel
-                JOIN {table} e ON e.id = rel.{column}
+                FROM counts
+                JOIN {table} e ON e.id = counts.entity_id
                 {ENTITY_STATS_JOIN}
-                WHERE rel.movie_id IN ({id_ph})
-                GROUP BY e.id
-                ORDER BY cnt DESC, popularity DESC, e.name ASC
+                ORDER BY counts.cnt DESC, popularity DESC, e.name ASC
                 LIMIT ?
                 """,
-                (kind, *movie_ids, fetch_limit),
+                (*movie_ids, kind, fetch_limit),
             ).fetchall()
             for r in crows:
                 sid = int(r["source_id"])

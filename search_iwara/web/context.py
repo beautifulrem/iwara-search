@@ -9,7 +9,8 @@ from __future__ import annotations
 import hashlib
 import threading
 import time
-from collections.abc import Callable
+from collections import OrderedDict
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Annotated, Final, Literal, NotRequired, TypedDict, TypeVar, cast
 
@@ -51,11 +52,12 @@ ENTITY_SEARCH_PARAM: Final[dict[EntityKind, str]] = {
 
 
 class TTLCache:
-    """Tiny thread-safe cache for data that only changes when a sync finishes."""
+    """Tiny thread-safe LRU + TTL cache for data that only changes when a sync finishes."""
 
-    def __init__(self, ttl: float) -> None:
+    def __init__(self, ttl: float, *, max_entries: int = 128) -> None:
         self.ttl = ttl
-        self._items: dict[str, tuple[float, object]] = {}
+        self.max_entries = max(1, max_entries)
+        self._items: OrderedDict[str, tuple[float, object]] = OrderedDict()
         self._lock = threading.Lock()
 
     def get_or_set(self, key: str, factory: Callable[[], T]) -> T:
@@ -63,11 +65,17 @@ class TTLCache:
         with self._lock:
             hit = self._items.get(key)
             if hit is not None and now - hit[0] < self.ttl:
+                self._items.move_to_end(key)
                 return cast("T", hit[1])
         value = factory()
+        stored_at = time.monotonic()
         with self._lock:
-            self._items = {k: v for k, v in self._items.items() if now - v[0] < self.ttl}
-            self._items[key] = (now, value)
+            for expired_key in [k for k, v in self._items.items() if stored_at - v[0] >= self.ttl]:
+                del self._items[expired_key]
+            self._items[key] = (stored_at, value)
+            self._items.move_to_end(key)
+            while len(self._items) > self.max_entries:
+                self._items.popitem(last=False)
         return value
 
 
@@ -339,6 +347,26 @@ def data_version(state: AppState) -> str:
 # computed from the same version (the TTL only bounds memory, not freshness).
 def facet_workbench(state: AppState, rankings: RankingStore) -> dict[EntityKind, list[RankingRow]]:
     return state.cache.get_or_set(f"workbench:{data_version(state)}", rankings.facet_workbench)
+
+
+def filtered_facet_workbench(
+    state: AppState,
+    search: SearchStore,
+    *,
+    filters: SearchFilters,
+    query: Mapping[str, str],
+    pinned: Mapping[EntityKind, Sequence[int]],
+    limit: int = 5,
+) -> tuple[dict[EntityKind, list[RankingRow]], bool]:
+    query_key = tuple(sorted((k, v) for k, v in query.items() if k != "page"))
+    pinned_key = tuple(
+        (kind, tuple(pinned.get(kind, ()))) for kind in ("characters", "tags", "authors", "origins")
+    )
+    cache_key = f"facets:{data_version(state)}:{limit}:{query_key!r}:{pinned_key!r}"
+    return state.cache.get_or_set(
+        cache_key,
+        lambda: search.facet_counts(filters, limit=limit, pinned=pinned),
+    )
 
 
 def dataset_status(state: AppState, rankings: RankingStore) -> DatasetStatus:
