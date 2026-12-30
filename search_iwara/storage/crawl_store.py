@@ -569,9 +569,17 @@ class CrawlStore:
     def movies_missing_detail(self) -> list[int]:
         rows = self.conn.execute(
             """
-            SELECT source_site_id FROM movies
-            WHERE status = 'active' AND detail_fetched_at IS NULL
-            ORDER BY source_site_id DESC
+            SELECT m.source_site_id
+            FROM movies m
+            WHERE m.status = 'active'
+              AND m.detail_fetched_at IS NULL
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM crawl_errors ce
+                  WHERE ce.entity_type = 'movie' AND ce.operation = 'detail'
+                    AND ce.entity_id = CAST(m.source_site_id AS TEXT)
+              )
+            ORDER BY m.source_site_id DESC
             """
         ).fetchall()
         return [int(row["source_site_id"]) for row in rows]
