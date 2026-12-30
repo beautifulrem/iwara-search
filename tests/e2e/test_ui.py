@@ -1030,3 +1030,129 @@ def test_filter_sheet_cancel_after_history_back(page: Page, app_url: str) -> Non
     expect(dialog).to_be_hidden()
     opener.click()
     expect(minimum).to_have_value("123")
+
+
+def _assert_not_busy(page: Page) -> None:
+    expect(page.locator("html")).not_to_have_class(re.compile(r"\bis-navigating\b"))
+    opacity = page.locator(".nav-progress").evaluate("el => getComputedStyle(el).opacity")
+    assert opacity == "0", opacity
+    expect(page.locator('dialog#filters button[type="submit"]')).not_to_have_attribute("aria-busy", "true")
+
+
+@pytest.mark.parametrize(
+    ("lang", "prefix", "expected_ids", "missing_query"),
+    [
+        ("en", "Author", {"81", "82"}, "NoSuchAuthorXYZ"),
+        ("zh-Hans", "星野", {"83", "84"}, "不存在的作者XYZ"),
+    ],
+)
+def test_filter_submit_disambiguation_dismiss_and_retry_keyboard_busy_state(
+    browser: Browser,
+    ambiguous_authors_app_url: str,
+    lang: str,
+    prefix: str,
+    expected_ids: set[str],
+    missing_query: str,
+) -> None:
+    page = open_page(browser, ambiguous_authors_app_url, f"/?lang={lang}", viewport=DESKTOP, scheme="light")
+    try:
+        initial_url = page.url
+        opener = page.locator('[data-dialog-open="filters"]').first
+        dialog = page.locator("dialog#filters")
+        combo = page.locator("#f-author_any")
+        submit_btn = dialog.locator('button[type="submit"]')
+
+        # 1. Blocked submit for ambiguous prefix keeps busy indicators clear
+        opener.click()
+        expect(dialog).to_be_visible()
+        combo.focus()
+        combo.fill(prefix)
+        listbox_id = combo.get_attribute("aria-controls")
+        assert listbox_id is not None
+        options = page.locator(f"#{listbox_id} [role=option]")
+        expect(options).to_have_count(2)
+
+        # Move focus to submit button and press Enter to trigger form submit while ambiguous text is pending
+        submit_btn.focus()
+        page.keyboard.press("Enter")
+        expect(dialog).to_be_visible()
+        expect(combo).to_be_focused()
+        expect(combo).to_have_attribute("aria-expanded", "true")
+        assert page.url == initial_url
+        _assert_not_busy(page)
+
+        # Dismiss via keyboard Escape (collapse popup -> clear input -> close dialog)
+        page.keyboard.press("Escape")
+        expect(combo).to_have_attribute("aria-expanded", "false")
+        page.keyboard.press("Escape")
+        expect(combo).to_have_value("")
+        page.keyboard.press("Escape")
+        expect(dialog).to_be_hidden()
+        _assert_not_busy(page)
+
+        # 2. Dialog close via restoreCommitted clears any in-flight busy state on the form
+        opener.click()
+        expect(dialog).to_be_visible()
+        page.evaluate(
+            """() => {
+                document.documentElement.classList.add('is-navigating');
+                const btn = document.querySelector('dialog#filters button[type="submit"]');
+                if (btn) btn.setAttribute('aria-busy', 'true');
+            }"""
+        )
+        page.keyboard.press("Escape")
+        expect(dialog).to_be_hidden()
+        _assert_not_busy(page)
+
+        # Canceled submit on a data-busy-form also leaves busy state clear
+        busy_after_canceled_submit = page.evaluate(
+            """() => {
+                const form = document.querySelector('form[data-busy-form]');
+                if (!form) return null;
+                const cancel = (event) => event.preventDefault();
+                form.addEventListener('submit', cancel, { capture: true, once: true });
+                form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+                return {
+                    navigating: document.documentElement.classList.contains('is-navigating'),
+                    busyButtons: form.querySelectorAll('button[type="submit"][aria-busy="true"]').length,
+                };
+            }"""
+        )
+        assert busy_after_canceled_submit == {"navigating": False, "busyButtons": 0}, (
+            busy_after_canceled_submit
+        )
+
+        # 3. Empty combobox flow via keyboard stays free of busy state
+        opener.click()
+        expect(dialog).to_be_visible()
+        combo.focus()
+        combo.fill(missing_query)
+        empty_msg = page.locator("dialog#filters .combo").filter(has=combo).locator(".combo__message")
+        expect(empty_msg).to_be_visible()
+        _assert_not_busy(page)
+        page.keyboard.press("Escape")
+        page.keyboard.press("Escape")
+        page.keyboard.press("Escape")
+        expect(dialog).to_be_hidden()
+        _assert_not_busy(page)
+
+        # 4. Reopen, disambiguate with ArrowDown + Enter, and submit succeeds normally
+        opener.click()
+        expect(dialog).to_be_visible()
+        combo.focus()
+        combo.fill(prefix)
+        expect(options).to_have_count(2)
+        page.keyboard.press("ArrowDown")
+        assert combo.get_attribute("aria-activedescendant")
+        page.keyboard.press("Enter")
+        expect(dialog.locator(".chip")).to_have_count(1)
+        submit_btn.focus()
+        page.keyboard.press("Enter")
+        page.wait_for_url(re.compile(r".*author_any=\d+.*"))
+        wait_ready(page)
+        match = re.search(r"author_any=(\d+)", page.url)
+        assert match is not None, page.url
+        assert match.group(1) in expected_ids, page.url
+        _assert_not_busy(page)
+    finally:
+        page.context.close()

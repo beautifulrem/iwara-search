@@ -210,9 +210,16 @@ function startProgress() {
   root.classList.add("is-navigating");
 }
 
+/** @param {ParentNode} [scope] */
+function clearProgress(scope = document) {
+  root.classList.remove("is-navigating");
+  for (const button of scope.querySelectorAll('[aria-busy="true"]')) button.removeAttribute("aria-busy");
+}
+
 function initNavigationFeedback() {
   for (const form of document.querySelectorAll("form[data-busy-form]")) {
-    form.addEventListener("submit", () => {
+    form.addEventListener("submit", (event) => {
+      if (event.defaultPrevented) return;
       startProgress();
       for (const button of form.querySelectorAll('button[type="submit"]')) button.setAttribute("aria-busy", "true");
     });
@@ -226,10 +233,7 @@ function initNavigationFeedback() {
     startProgress();
   });
   // Restored from the back/forward cache: clear any in-flight state.
-  window.addEventListener("pageshow", () => {
-    root.classList.remove("is-navigating");
-    for (const button of document.querySelectorAll('[aria-busy="true"]')) button.removeAttribute("aria-busy");
-  });
+  window.addEventListener("pageshow", () => clearProgress());
 }
 
 /* ------------------------------------------------------- menus (details) */
@@ -813,6 +817,7 @@ function initFilterForms() {
     ).map((details) => ({ details, open: details.open }));
 
     const restoreCommitted = () => {
+      clearProgress(form);
       for (const { handle, snap } of comboSnaps) handle.restore(snap);
       for (const { input, value } of rangeSnaps) input.value = value;
       for (const radio of titleModeRadios) radio.checked = radio.value === initialTitleMode;
