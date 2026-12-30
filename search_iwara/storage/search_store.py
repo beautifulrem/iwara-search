@@ -55,6 +55,18 @@ class _FtsSpec:
 
 
 @dataclass(slots=True, frozen=True)
+class _CompiledTextQuery:
+    """Single-pass tokenization, length partitioning, and FTS5 MATCH formatting."""
+
+    mode: TitleMode
+    joiner: str
+    token_count: int
+    short_match: str | None
+    long_match: str | None
+    long_like_tokens: tuple[str, ...]
+
+
+@dataclass(slots=True, frozen=True)
 class _StructuredWhere:
     clauses: list[str]
     params: list[Any]
@@ -112,6 +124,55 @@ class SearchStore:
 
     # --- search ------------------------------------------------------------------------------
 
+    def _compile_text_query(self, filters: SearchFilters) -> _CompiledTextQuery | None:
+        tokens = split_query_tokens(filters.q)[:MAX_QUERY_TOKENS]
+        if not tokens:
+            return None
+        joiner = " OR " if filters.title_mode == "any" else " AND "
+        long_tokens = [t for t in tokens if len(t) >= TRIGRAM_MIN_LENGTH]
+        short_tokens = [t for t in tokens if len(t) < TRIGRAM_MIN_LENGTH]
+        short_match = (
+            joiner.join(
+                _fts_phrase(token) if is_cjk(token) else _fts_phrase(token) + "*" for token in short_tokens
+            )
+            if short_tokens
+            else None
+        )
+        long_match = (
+            joiner.join(_fts_phrase(token) for token in long_tokens) if long_tokens and self.trigram else None
+        )
+        long_like_tokens = tuple(long_tokens) if long_tokens and not self.trigram else ()
+        return _CompiledTextQuery(
+            mode=filters.title_mode,
+            joiner=joiner,
+            token_count=len(tokens),
+            short_match=short_match,
+            long_match=long_match,
+            long_like_tokens=long_like_tokens,
+        )
+
+    @staticmethod
+    def _text_clause_from_compiled(compiled: _CompiledTextQuery | None) -> tuple[str | None, list[Any]]:
+        if compiled is None:
+            return None, []
+        parts: list[str] = []
+        params: list[Any] = []
+        if compiled.long_match is not None:
+            parts.append("m.id IN (SELECT rowid FROM movie_search WHERE movie_search MATCH ?)")
+            params.append(compiled.long_match)
+        elif compiled.long_like_tokens:  # SQLite < 3.34: no trigram tokenizer, substring LIKE instead
+            for token in compiled.long_like_tokens:
+                parts.append(
+                    "m.id IN (SELECT rowid FROM movie_search "
+                    "WHERE title LIKE ? ESCAPE '\\' OR keywords LIKE ? ESCAPE '\\')"
+                )
+                like = f"%{escape_like(token)}%"
+                params.extend((like, like))
+        if compiled.short_match is not None:
+            parts.append("m.id IN (SELECT rowid FROM movie_search_short WHERE movie_search_short MATCH ?)")
+            params.append(compiled.short_match)
+        return "(" + compiled.joiner.join(parts) + ")", params
+
     def _text_clause(self, filters: SearchFilters) -> tuple[str | None, list[Any]]:
         """Route each token to an index; no query shape falls back to a table scan.
 
@@ -120,34 +181,7 @@ class SearchStore:
         * 1-2 other characters: indexed word-prefix match in ``movie_search_short``.
         """
 
-        tokens = split_query_tokens(filters.q)[:MAX_QUERY_TOKENS]
-        if not tokens:
-            return None, []
-        joiner = " OR " if filters.title_mode == "any" else " AND "
-        long_tokens = [t for t in tokens if len(t) >= TRIGRAM_MIN_LENGTH]
-        short_tokens = [t for t in tokens if len(t) < TRIGRAM_MIN_LENGTH]
-        parts: list[str] = []
-        params: list[Any] = []
-        if long_tokens and self.trigram:
-            parts.append("m.id IN (SELECT rowid FROM movie_search WHERE movie_search MATCH ?)")
-            params.append(joiner.join(_fts_phrase(token) for token in long_tokens))
-        elif long_tokens:  # SQLite < 3.34: no trigram tokenizer, substring LIKE instead
-            for token in long_tokens:
-                parts.append(
-                    "m.id IN (SELECT rowid FROM movie_search "
-                    "WHERE title LIKE ? ESCAPE '\\' OR keywords LIKE ? ESCAPE '\\')"
-                )
-                like = f"%{escape_like(token)}%"
-                params.extend((like, like))
-        if short_tokens:
-            parts.append("m.id IN (SELECT rowid FROM movie_search_short WHERE movie_search_short MATCH ?)")
-            params.append(
-                joiner.join(
-                    _fts_phrase(token) if is_cjk(token) else _fts_phrase(token) + "*"
-                    for token in short_tokens
-                )
-            )
-        return "(" + joiner.join(parts) + ")", params
+        return self._text_clause_from_compiled(self._compile_text_query(filters))
 
     def _entity_clause(self, kind: EntityKind, mode: str, ids: list[int]) -> tuple[list[str], list[Any]]:
         unique_ids = list(dict.fromkeys(ids))
@@ -206,27 +240,22 @@ class SearchStore:
         sql = f"m.id {operator} (SELECT rel.movie_id FROM {join_table} rel WHERE rel.{column} IN ({int_ph}))"
         return [sql], internal_ids
 
+    def _fts_spec_from_compiled(self, compiled: _CompiledTextQuery | None) -> _FtsSpec | None:
+        if not self.trigram or compiled is None:
+            return None
+        branches: list[tuple[str, str]] = []
+        if compiled.short_match is not None:
+            branches.append(("movie_search_short", compiled.short_match))
+        if compiled.long_match is not None:
+            branches.append(("movie_search", compiled.long_match))
+        return _FtsSpec(mode=compiled.mode, branches=tuple(branches), token_count=compiled.token_count)
+
     def _fts_spec(self, filters: SearchFilters) -> _FtsSpec | None:
         """Return FTS5 branches when the text query is pure FTS5 (trigram mode), else ``None``."""
 
         if not self.trigram:
             return None
-        tokens = split_query_tokens(filters.q)[:MAX_QUERY_TOKENS]
-        if not tokens:
-            return None
-        joiner = " OR " if filters.title_mode == "any" else " AND "
-        long_tokens = [t for t in tokens if len(t) >= TRIGRAM_MIN_LENGTH]
-        short_tokens = [t for t in tokens if len(t) < TRIGRAM_MIN_LENGTH]
-        branches: list[tuple[str, str]] = []
-        if short_tokens:
-            short_match = joiner.join(
-                _fts_phrase(token) if is_cjk(token) else _fts_phrase(token) + "*" for token in short_tokens
-            )
-            branches.append(("movie_search_short", short_match))
-        if long_tokens:
-            long_match = joiner.join(_fts_phrase(token) for token in long_tokens)
-            branches.append(("movie_search", long_match))
-        return _FtsSpec(mode=filters.title_mode, branches=tuple(branches), token_count=len(tokens))
+        return self._fts_spec_from_compiled(self._compile_text_query(filters))
 
     def _fts_probe_count(self, table: str, match_expr: str, limit: int) -> int:
         return int(
@@ -548,7 +577,8 @@ class SearchStore:
         structured = self._build_non_text_where(filters)
         non_text_clauses, non_text_params = structured.clauses, structured.params
         non_text_where = " AND ".join(non_text_clauses)
-        text_clause, text_params = self._text_clause(filters)
+        compiled_text = self._compile_text_query(filters)
+        text_clause, text_params = self._text_clause_from_compiled(compiled_text)
         if text_clause:
             where_sql = " AND ".join([non_text_clauses[0], text_clause, *non_text_clauses[1:]])
             params = [*text_params, *non_text_params]
@@ -556,7 +586,7 @@ class SearchStore:
             where_sql = non_text_where
             params = non_text_params
 
-        fts = self._fts_spec(filters) if not structured.has_selective_driver else None
+        fts = self._fts_spec_from_compiled(compiled_text) if not structured.has_selective_driver else None
         if fts is not None and self._has_selective_range_filter(
             structured.range_clauses, structured.range_params
         ):

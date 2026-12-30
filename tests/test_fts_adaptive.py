@@ -333,6 +333,106 @@ def test_non_trigram_fallback_and_build_where_contract(fts_conn: sqlite3.Connect
     assert res.total_is_capped
 
 
+def test_search_compiles_text_query_once(
+    fts_conn: sqlite3.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SearchStore.search tokenizes and compiles a text query once per call."""
+
+    calls = 0
+    orig_split = search_store_mod.split_query_tokens
+
+    def _counting_split(text: str) -> list[str]:
+        nonlocal calls
+        calls += 1
+        return orig_split(text)
+
+    monkeypatch.setattr(search_store_mod, "split_query_tokens", _counting_split)
+
+    trigram_store = SearchStore(fts_conn, trigram=True)
+    for flt in (
+        SearchFilters(q="初音 dance", title_mode="any"),
+        SearchFilters(q="初音 dance", title_mode="all"),
+        SearchFilters(q=""),
+    ):
+        calls = 0
+        trigram_store.search(flt, page=1, page_size=10, max_results=100)
+        assert calls == 1, f"Expected single compilation for {flt=}, got {calls}"
+
+    # Verify _fts_spec branch ordering (movie_search_short before movie_search) and empty-query None.
+    mixed_spec = trigram_store._fts_spec(SearchFilters(q="初音 dance", title_mode="any"))
+    assert mixed_spec is not None
+    assert [table for table, _ in mixed_spec.branches] == ["movie_search_short", "movie_search"]
+    assert trigram_store._fts_spec(SearchFilters(q="   ")) is None
+
+    fallback_store = SearchStore(fts_conn, trigram=False)
+    calls = 0
+    fallback_store.search(
+        SearchFilters(q="初音 dance", title_mode="any"), page=1, page_size=10, max_results=100
+    )
+    assert calls == 1
+
+
+@pytest.fixture(scope="module")
+def non_trigram_fts_conn(
+    fts_conn: sqlite3.Connection,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> sqlite3.Connection:
+    """Copy of ``fts_conn`` rebuilt with a stored-content ``unicode61`` index (non-trigram mode)."""
+
+    from search_iwara.storage.search_index import rebuild_all_indexes
+
+    path: Path = tmp_path_factory.mktemp("fts_non_trigram") / "non_trigram.sqlite3"
+    conn = connect(path)
+    fts_conn.backup(conn)
+    with conn:
+        rebuild_all_indexes(conn, tokenizer="unicode61")
+        conn.execute("UPDATE app_meta SET value = 'unicode61' WHERE key = 'fts_tokenizer'")
+    yield conn
+    conn.close()
+
+
+@pytest.mark.parametrize(
+    ("q", "title_mode"),
+    [
+        ("初音 dance", "any"),
+        ("初音 dance", "all"),
+        ("mm dance", "any"),
+        ("mm dance", "all"),
+        ("yelan 水着", "any"),
+        ("yelan 水着", "all"),
+    ],
+)
+def test_non_trigram_mixed_short_and_long_query_equivalence(
+    fts_conn: sqlite3.Connection,
+    non_trigram_fts_conn: sqlite3.Connection,
+    q: str,
+    title_mode: str,
+) -> None:
+    """Non-trigram mode pairs LIKE long clauses with movie_search_short MATCH and matches trigram results."""
+
+    trigram_store = SearchStore(fts_conn, trigram=True)
+    fallback_store = SearchStore(non_trigram_fts_conn)
+    assert fallback_store.trigram is False
+    flt = SearchFilters(q=q, title_mode=title_mode)  # type: ignore[arg-type]
+
+    assert fallback_store._fts_spec(flt) is None
+    where_sql, _ = fallback_store.build_where(flt)
+    assert "LIKE ? ESCAPE '\\'" in where_sql
+    assert "movie_search_short MATCH ?" in where_sql
+    assert "movie_search MATCH ?" not in where_sql
+
+    _assert_parity(fallback_store, flt, page=1, page_size=10, max_results=10_000)
+
+    trigram_page = trigram_store.search(flt, page=1, page_size=10, max_results=10_000)
+    fallback_page = fallback_store.search(flt, page=1, page_size=10, max_results=10_000)
+    assert [c.source_site_id for c in fallback_page.items] == [c.source_site_id for c in trigram_page.items]
+    assert fallback_page.total == trigram_page.total
+    assert fallback_page.total_is_capped == trigram_page.total_is_capped
+    assert fallback_page.page == trigram_page.page
+    assert fallback_page.page_count == trigram_page.page_count
+
+
 def test_exists_query_plan_uses_covering_sort_index(fts_conn: sqlite3.Connection) -> None:
     """Verify the actual page query reads one ordered index window without a temp B-tree."""
 
