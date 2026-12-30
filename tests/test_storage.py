@@ -1030,3 +1030,82 @@ def test_connect_closes_handle_on_pragma_failure(tmp_path: Path, readonly: bool)
             opened.execute("SELECT 1")
     finally:
         opened.close()
+
+
+def test_verify_index_parity_detects_drift_without_mutating(
+    store: CrawlStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import search_iwara.storage.search_index as idx_mod
+
+    seed(
+        store,
+        (
+            make_detail(101, title="alpha dance"),
+            make_detail(102, title="beta wave"),
+            make_detail(103, title="gamma pulse"),
+        ),
+    )
+    with store.transaction():
+        store.mark_movie_missing(103, "https://oreno3d.com/movies/103")
+
+    clean = store.verify_index_parity()
+    assert clean.ok is True
+    assert clean.active_movies == 2
+    assert clean.movie_search_rows == 2
+    assert clean.movie_search_short_rows == 2
+    assert clean.fts_dirty is False
+    assert clean.integrity_error is None
+    assert clean.issues() == []
+
+    # Introduce drift: missing row in movie_search, extra row in both tables, and pending fts_dirty
+    row_102 = store.conn.execute("SELECT id FROM movies WHERE source_site_id = 102").fetchone()
+    row_103 = store.conn.execute("SELECT id FROM movies WHERE source_site_id = 103").fetchone()
+    assert row_102 is not None
+    assert row_103 is not None
+    with store.transaction():
+        store.conn.execute("DELETE FROM movie_search WHERE rowid = ?", (int(row_102["id"]),))
+        store.conn.execute(
+            "INSERT INTO movie_search(rowid, title, keywords) VALUES (?, 'ghost', '')",
+            (int(row_103["id"]),),
+        )
+        store.conn.execute("INSERT INTO movie_search_short(rowid, terms) VALUES (99999, 'extra')")
+        store.conn.execute(
+            "INSERT INTO app_meta(key, value) VALUES ('fts_dirty', '1') "
+            "ON CONFLICT(key) DO UPDATE SET value = '1'"
+        )
+
+    # Even though movie_search_rows == active_movies == 2, rowid set-difference catches missing + extra
+    drifted = store.verify_index_parity()
+    assert drifted.ok is False
+    assert drifted.fts_dirty is True
+    assert drifted.movie_search_rows == 2
+    assert drifted.movie_search_missing == 1
+    assert drifted.movie_search_extra == 1
+    assert drifted.movie_search_short_rows == 3
+    assert drifted.movie_search_short_missing == 0
+    assert drifted.movie_search_short_extra == 1
+    issues = drifted.issues()
+    assert any("fts_dirty" in item for item in issues)
+    assert any("movie_search drift" in item for item in issues)
+    assert any("movie_search_short drift" in item for item in issues)
+
+    # Non-mutating: fts_dirty and drifted FTS rows remain untouched
+    assert store.conn.execute("SELECT value FROM app_meta WHERE key = 'fts_dirty'").fetchone()[0] == "1"
+    assert store.conn.execute("SELECT COUNT(*) FROM movie_search_short").fetchone()[0] == 3
+
+    # Integrity-check errors are captured on the report
+    def boom(_conn: sqlite3.Connection) -> None:
+        raise sqlite3.DatabaseError("database disk image is malformed")
+
+    monkeypatch.setattr(idx_mod, "verify_indexes", boom)
+    broken = store.verify_index_parity()
+    assert broken.ok is False
+    assert broken.integrity_error == "database disk image is malformed"
+    assert any("integrity-check failed" in item for item in broken.issues())
+
+    # Full reindex repairs all drift and clears fts_dirty
+    monkeypatch.undo()
+    store.reindex_all(verify=True)
+    repaired = store.verify_index_parity()
+    assert repaired.ok is True
+    assert repaired.issues() == []

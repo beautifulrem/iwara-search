@@ -15,7 +15,15 @@ from ..models import CrawlerStats, EntityKind, EntityRef, ListUpsertResult, Movi
 from ..utils import ASCII_DIGITS_RE, utc_now
 from .connection import TransactionManager, connect
 from .migrations import migrate
-from .search_index import index_movie, index_movies_batch, merge_indexes, rebuild_all_indexes, verify_indexes
+from .search_index import (
+    IndexParityReport,
+    index_movie,
+    index_movies_batch,
+    merge_indexes,
+    rebuild_all_indexes,
+    verify_index_parity,
+    verify_indexes,
+)
 from .sql import (
     ACTIVE_MOVIES_REFRESH,
     BUMP_DATA_REVISION,
@@ -421,6 +429,11 @@ class CrawlStore:
                 verify_indexes(self.conn)
             self._bump_revision()
         self.conn.execute("PRAGMA optimize")
+
+    def verify_index_parity(self) -> IndexParityReport:
+        """Verify active-movie parity, ``fts_dirty`` state, and FTS5 integrity without rebuilding."""
+
+        return verify_index_parity(self.conn)
 
     # --- crawl bookkeeping -------------------------------------------------------------------
 
