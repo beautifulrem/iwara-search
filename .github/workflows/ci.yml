@@ -42,7 +42,7 @@ jobs:
       - run: uv run mypy
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
       - name: JS type-check (tsc --checkJs)
         run: |
@@ -121,6 +121,11 @@ jobs:
       - run: >-
           uvx --python 3.13 --from pip-audit==2.10.1
           pip-audit --strict --disable-pip --no-deps --requirement requirements.txt
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - name: npm dependency audit
+        run: npm audit --audit-level=high
 
   deploy-assets:
     name: Deploy tooling & container
