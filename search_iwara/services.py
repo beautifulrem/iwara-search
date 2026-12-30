@@ -452,7 +452,7 @@ class SyncService:
                         checkpoint_frozen = True  # resume must revisit the gap
                     else:
                         ids, _ = self._persist_listing(outcome, summary)
-                        await pipeline.submit(ids)
+                        await pipeline.submit(self.store.without_detail_errors(ids))
                         if not checkpoint_frozen:
                             with self.store.transaction():
                                 self.store.set_state(STATE_FULL_COMPLETED, page)
@@ -517,7 +517,7 @@ class SyncService:
                 else:
                     consecutive_failures = 0
                     ids, has_new = self._persist_listing(listing, summary, track_overlap=True)
-                    await pipeline.submit(ids)
+                    await pipeline.submit(self.store.without_detail_errors(ids))
                     # "Stable" means no *new* movies: counters on recent pages change constantly.
                     stable_pages = 0 if has_new else stable_pages + 1
                     known_last_page = listing.last_page

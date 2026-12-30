@@ -982,6 +982,99 @@ def test_replay_defers_failed_details_to_the_retry_queue(store: CrawlStore):
     assert {row[0] for row in store.conn.execute("SELECT entity_id FROM crawl_errors")} == {"11", "12"}
 
 
+def test_sync_latest_main_scan_defers_failed_details_to_retry_queue(store: CrawlStore):
+    ids = list(range(9, 0, -1))
+    initial = FakeClient(
+        ids,
+        failing_details={i: RetriesExhaustedError("u", 3, "timeout") for i in (9, 8, 7)},
+    )
+    first_summary = latest(store, initial, stable_page_limit=2)
+    assert not first_summary.clean
+    assert first_summary.failed_details == 3
+
+    # On page 1 of the main scan: 9 is backed off, 8 is capped, and 7 is due.
+    store.conn.execute(
+        "UPDATE crawl_errors SET next_retry_at = '2099-01-01T00:00:00+00:00' WHERE entity_id = '9'"
+    )
+    store.conn.execute(
+        "UPDATE crawl_errors SET attempts = ?, next_retry_at = '2000-01-01T00:00:00+00:00' "
+        "WHERE entity_id = '8'",
+        (OPTIONS.detail_max_attempts,),
+    )
+    store.conn.execute(
+        "UPDATE crawl_errors SET next_retry_at = '2000-01-01T00:00:00+00:00' WHERE entity_id = '7'"
+    )
+
+    # Keep 9 and 8 failing on the remote to confirm they are never re-fetched during the repeat scan.
+    rerun = FakeClient(
+        ids,
+        failing_details={i: RetriesExhaustedError("u", 3, "timeout") for i in (9, 8)},
+    )
+    summary = latest(store, rerun, stable_page_limit=2)
+    assert summary.clean
+    assert runs(store)[-1] == ("latest", "success")
+    assert rerun.page_calls == [1, 2]
+    assert rerun.detail_calls == [7]
+    assert 7 in detailed_ids(store)
+    assert dict(
+        store.conn.execute(
+            "SELECT entity_id, attempts FROM crawl_errors WHERE entity_type = 'movie' AND operation = 'detail'"
+        )
+    ) == {"8": OPTIONS.detail_max_attempts, "9": 1}
+
+
+def test_sync_full_defers_failed_details_in_listing_scans_and_missing_detail_queue(store: CrawlStore):
+    ids = list(range(12, 0, -1))
+    # Page 1: [12, 11, 10], Page 2: [9, 8, 7], Page 3: [6, 5, 4], Page 4: [3, 2, 1].
+    # Record failures on page 1 (main scan: 12 backed off, 11 capped, 10 due) and page 4
+    # (reached only via movies_missing_detail / _retry_backlog when max_pages=1: 3 backed off, 2 capped, 1 due).
+    initial = FakeClient(
+        ids,
+        failing_details={i: RetriesExhaustedError("u", 3, "timeout") for i in (12, 11, 10, 3, 2, 1)},
+    )
+    first_summary = full(store, initial)
+    assert not first_summary.clean
+    assert first_summary.failed_details == 6
+
+    # Also leave movie 4 with detail_fetched_at IS NULL and no crawl_errors row to verify
+    # movies_missing_detail() still picks up non-errored missing details.
+    with store.transaction():
+        store.conn.execute("UPDATE movies SET detail_fetched_at = NULL WHERE source_site_id = 4")
+
+    store.conn.execute(
+        "UPDATE crawl_errors SET next_retry_at = '2099-01-01T00:00:00+00:00' WHERE entity_id IN ('12', '3')"
+    )
+    store.conn.execute(
+        "UPDATE crawl_errors SET attempts = ?, next_retry_at = '2000-01-01T00:00:00+00:00' "
+        "WHERE entity_id IN ('11', '2')",
+        (OPTIONS.detail_max_attempts,),
+    )
+    store.conn.execute(
+        "UPDATE crawl_errors SET next_retry_at = '2000-01-01T00:00:00+00:00' WHERE entity_id IN ('10', '1')"
+    )
+
+    rerun = FakeClient(
+        ids,
+        failing_details={i: RetriesExhaustedError("u", 3, "timeout") for i in (12, 11, 3, 2)},
+    )
+    summary = full(store, rerun, start_page=1, max_pages=1)
+    assert summary.clean
+    assert runs(store)[-1] == ("full", "success")
+    assert rerun.page_calls == [1]
+    assert sorted(rerun.detail_calls) == [1, 4, 10]
+    assert {1, 4, 10} <= detailed_ids(store)
+    assert dict(
+        store.conn.execute(
+            "SELECT entity_id, attempts FROM crawl_errors WHERE entity_type = 'movie' AND operation = 'detail'"
+        )
+    ) == {
+        "2": OPTIONS.detail_max_attempts,
+        "3": 1,
+        "11": OPTIONS.detail_max_attempts,
+        "12": 1,
+    }
+
+
 def test_sync_latest_replay_persists_deferred_overlap_when_max_pages_exhausted(store: CrawlStore):
     # 1. Page 4 ([15, 14, 13]) fails during initial sync latest.
     initial_ids = list(range(24, 0, -1))

@@ -369,6 +369,39 @@ def test_state_and_missing_detail_queue(store: CrawlStore):
     assert store.movies_missing_detail() == [9]
 
 
+def test_movies_missing_detail_excludes_recorded_detail_errors(store: CrawlStore):
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    error = RuntimeError("timeout")
+    with store.transaction():
+        for source_id in (10, 11, 12, 13, 14):
+            store.upsert_movie_list_item(
+                MovieListItem(
+                    source_id,
+                    f"https://oreno3d.com/movies/{source_id}",
+                    f"t{source_id}",
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            )
+        # 11 has a backed-off detail error; 12 has a capped detail error; 13 has a listing error only.
+        store.log_error(
+            entity_type="movie", entity_id="11", operation="detail", url="u/11", error=error, now=now
+        )
+        for _ in range(3):
+            store.log_error(
+                entity_type="movie", entity_id="12", operation="detail", url="u/12", error=error, now=now
+            )
+        store.log_error(
+            entity_type="listing", entity_id="13", operation="list", url="u/?page=13", error=error, now=now
+        )
+        # 14 is already detailed.
+        store.apply_movie_detail(make_detail(14, title="detailed"))
+
+    assert store.movies_missing_detail() == [13, 10]
+
+
 def test_transactions_roll_back_and_nest(store: CrawlStore):
     def failing_unit_of_work() -> None:
         with store.transaction():
