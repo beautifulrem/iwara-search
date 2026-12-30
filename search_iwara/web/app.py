@@ -130,7 +130,8 @@ def _error_page(request: Request, status_code: int, *, detail: Any = None) -> Re
             rankings = RankingStore(state.pool.get())
         except Exception:  # never mask the original error response if DB is down
             rankings = None
-    base = base_context(request, state, lang=lang, rankings=rankings)
+    # Error pages must not preserve unvalidated query parameters in header search inputs.
+    base = base_context(request, state, lang=lang, rankings=rankings, canonical_query=None)
     base["page_title"] = f"{status_code} · {base['tr']('brand')}"
     context: ErrorContext = {
         **base,

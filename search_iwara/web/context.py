@@ -414,11 +414,14 @@ def base_context(
         lang_query = query if code is None else {**query, "lang": code}
         return str(request.url.replace(query=update_query_params(lang_query), fragment=""))
 
-    source_params = canonical_query if (canonical_query is not None and path == "/") else request.query_params
-    header_hidden = {
-        key: value for key, value in source_params.items() if key not in {"q", "page", "lang"} and value
-    }
-    header_query = request.query_params.get("q", "").strip() if path == "/" else ""
+    if canonical_query is not None and path == "/":
+        header_hidden = {
+            key: value for key, value in canonical_query.items() if key not in {"q", "page", "lang"} and value
+        }
+        header_query = canonical_query.get("q", "").strip()
+    else:
+        header_hidden = {}
+        header_query = ""
     return {
         "request": request,
         "lang": lang,
@@ -446,8 +449,8 @@ def base_context(
         "robots": "index,follow" if state.settings.allow_indexing else "noindex,nofollow",
         "nav": nav,
         "header_query": header_query,
-        "header_hidden": header_hidden if path == "/" else {},
-        "clear_query_href": search_href(query, q=None) if (path == "/" and header_query) else None,
+        "header_hidden": header_hidden,
+        "clear_query_href": search_href(query, q=None) if header_query else None,
         "scoped_filter_count": 0,
         "workbench": None,
         "workbench_note": "",
