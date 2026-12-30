@@ -262,20 +262,29 @@ def _open_sync_store(db_path: Path, *, allow_migrate: bool) -> CrawlStore:
     return CrawlStore(connection)
 
 
-def _require_current_schema(db_path: Path, connection: sqlite3.Connection) -> None:
+def _require_current_schema(
+    db_path: Path,
+    connection: sqlite3.Connection,
+    *,
+    reason: str = "and --no-migrate is set",
+    echo_stderr: bool = False,
+) -> None:
     version = current_version(connection)
     if version > SCHEMA_VERSION:
         err = schema_version_error(version)
         logger.error("%s", err)
+        if echo_stderr:
+            typer.echo(str(err), err=True)
         raise typer.Exit(EXIT_FAILURES) from err
     if version < SCHEMA_VERSION:
-        logger.error(
-            "database %s is at schema v%d (expected v%d) and --no-migrate is set; "
-            "run 'search-iwara db migrate' after taking a backup",
-            db_path,
-            version,
-            SCHEMA_VERSION,
+        suffix = f" {reason}" if reason else ""
+        msg = (
+            f"database {db_path} is at schema v{version} (expected v{SCHEMA_VERSION}){suffix}; "
+            "run 'search-iwara db migrate' after taking a backup"
         )
+        logger.error("%s", msg)
+        if echo_stderr:
+            typer.echo(msg, err=True)
         raise typer.Exit(EXIT_FAILURES)
 
 
@@ -474,21 +483,70 @@ def db_refresh(db_path: DbPathOption = None) -> None:
     typer.echo("derived data refreshed")
 
 
+def _open_verify_store(db_path: Path) -> CrawlStore:
+    if not db_path.exists():
+        msg = f"database {db_path} does not exist; run 'search-iwara db migrate' first"
+        logger.error("%s", msg)
+        typer.echo(msg, err=True)
+        raise typer.Exit(EXIT_FAILURES)
+    try:
+        connection = connect(
+            db_path,
+            check_existing=lambda conn: _require_current_schema(db_path, conn, reason="", echo_stderr=True),
+        )
+    except sqlite3.Error as exc:
+        msg = f"cannot open database at {db_path}: {exc}"
+        logger.error("%s", msg)
+        typer.echo(msg, err=True)
+        raise typer.Exit(EXIT_FAILURES) from exc
+    return CrawlStore(connection)
+
+
 @db_app.command("reindex")
 def db_reindex(
     db_path: DbPathOption = None,
-    verify: Annotated[bool, typer.Option("--verify/--no-verify", help="Run FTS5 integrity-check.")] = True,
+    verify: Annotated[
+        bool,
+        typer.Option(
+            "--verify",
+            help="Verify active-movie index parity, fts_dirty state, and FTS5 integrity without rebuilding.",
+        ),
+    ] = False,
 ) -> None:
-    """Rebuild and optimize full-text search indexes from active movies."""
+    """Rebuild and optimize full-text search indexes, or --verify active-movie index parity."""
 
     settings = _settings(db_path=db_path)
+    if verify:
+        store = _open_verify_store(settings.db_path)
+        try:
+            report = store.verify_index_parity()
+        except sqlite3.Error as exc:
+            msg = f"search index verification failed: {exc}"
+            logger.error("%s", msg)
+            typer.echo(msg, err=True)
+            raise typer.Exit(EXIT_FAILURES) from exc
+        finally:
+            store.close()
+        if report.ok:
+            typer.echo(
+                f"search indexes verified (active={report.active_movies}, "
+                f"movie_search={report.movie_search_rows}, "
+                f"movie_search_short={report.movie_search_short_rows}, fts_dirty=False)"
+            )
+            return
+        details = "; ".join(report.issues())
+        msg = f"search index parity mismatch (active={report.active_movies}): {details}"
+        logger.error("%s", msg)
+        typer.echo(msg, err=True)
+        raise typer.Exit(EXIT_FAILURES)
+
     with _cli_write_lock(settings.db_path):
         store = CrawlStore.open(settings.db_path)
         try:
-            store.reindex_all(verify=verify)
+            store.reindex_all(verify=True)
         finally:
             store.close()
-    typer.echo(f"search indexes rebuilt (verified={verify})")
+    typer.echo("search indexes rebuilt (verified=True)")
 
 
 @db_app.command("suppress")

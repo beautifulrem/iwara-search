@@ -18,7 +18,8 @@ from __future__ import annotations
 import re
 import sqlite3
 from collections.abc import Sequence
-from typing import Final
+from dataclasses import dataclass
+from typing import Final, Literal
 
 from .connection import contentless_delete_supported, trigram_supported
 from .sql import SEARCH_DOCUMENT_SELECT
@@ -162,3 +163,107 @@ def optimize_indexes(conn: sqlite3.Connection) -> None:
 def verify_indexes(conn: sqlite3.Connection) -> None:
     conn.execute("INSERT INTO movie_search(movie_search) VALUES ('integrity-check')")
     conn.execute("INSERT INTO movie_search_short(movie_search_short) VALUES ('integrity-check')")
+
+
+@dataclass(frozen=True, slots=True)
+class IndexParityReport:
+    """Non-mutating parity check across active movies, FTS5 tables, and ``fts_dirty``."""
+
+    active_movies: int
+    movie_search_rows: int
+    movie_search_missing: int
+    movie_search_extra: int
+    movie_search_short_rows: int
+    movie_search_short_missing: int
+    movie_search_short_extra: int
+    fts_dirty: bool
+    integrity_error: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        return (
+            not self.fts_dirty
+            and self.integrity_error is None
+            and self.movie_search_rows == self.active_movies
+            and self.movie_search_missing == 0
+            and self.movie_search_extra == 0
+            and self.movie_search_short_rows == self.active_movies
+            and self.movie_search_short_missing == 0
+            and self.movie_search_short_extra == 0
+        )
+
+    def issues(self) -> list[str]:
+        problems: list[str] = []
+        if self.fts_dirty:
+            problems.append("pending fts_dirty marker in app_meta")
+        if (
+            self.movie_search_missing
+            or self.movie_search_extra
+            or self.movie_search_rows != self.active_movies
+        ):
+            problems.append(
+                f"movie_search drift (rows={self.movie_search_rows}, "
+                f"missing={self.movie_search_missing}, extra={self.movie_search_extra})"
+            )
+        if (
+            self.movie_search_short_missing
+            or self.movie_search_short_extra
+            or self.movie_search_short_rows != self.active_movies
+        ):
+            problems.append(
+                f"movie_search_short drift (rows={self.movie_search_short_rows}, "
+                f"missing={self.movie_search_short_missing}, extra={self.movie_search_short_extra})"
+            )
+        if self.integrity_error is not None:
+            problems.append(f"FTS5 integrity-check failed: {self.integrity_error}")
+        return problems
+
+
+def _table_parity(
+    conn: sqlite3.Connection, table: Literal["movie_search", "movie_search_short"]
+) -> tuple[int, int, int]:
+    total = int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+    missing = int(
+        conn.execute(
+            f"""
+            SELECT COUNT(*) FROM movies m
+            WHERE m.status = 'active'
+              AND NOT EXISTS (SELECT 1 FROM {table} f WHERE f.rowid = m.id)
+            """
+        ).fetchone()[0]
+    )
+    extra = int(
+        conn.execute(
+            f"""
+            SELECT COUNT(*) FROM {table} f
+            WHERE NOT EXISTS (SELECT 1 FROM movies m WHERE m.id = f.rowid AND m.status = 'active')
+            """
+        ).fetchone()[0]
+    )
+    return total, missing, extra
+
+
+def verify_index_parity(conn: sqlite3.Connection) -> IndexParityReport:
+    """Verify active-movie parity, ``fts_dirty`` state, and FTS5 integrity without mutating data."""
+
+    dirty_row = conn.execute("SELECT value FROM app_meta WHERE key = 'fts_dirty'").fetchone()
+    fts_dirty = dirty_row is not None and str(dirty_row[0]) not in ("", "0")
+    active_movies = int(conn.execute("SELECT COUNT(*) FROM movies WHERE status = 'active'").fetchone()[0])
+    ms_rows, ms_missing, ms_extra = _table_parity(conn, "movie_search")
+    short_rows, short_missing, short_extra = _table_parity(conn, "movie_search_short")
+    integrity_error: str | None = None
+    try:
+        verify_indexes(conn)
+    except sqlite3.Error as exc:
+        integrity_error = str(exc)
+    return IndexParityReport(
+        active_movies=active_movies,
+        movie_search_rows=ms_rows,
+        movie_search_missing=ms_missing,
+        movie_search_extra=ms_extra,
+        movie_search_short_rows=short_rows,
+        movie_search_short_missing=short_missing,
+        movie_search_short_extra=short_extra,
+        fts_dirty=fts_dirty,
+        integrity_error=integrity_error,
+    )

@@ -483,6 +483,9 @@ def test_db_suppress_unsuppress_and_reindex(tmp_path: Path) -> None:
     assert "unsuppressed 1" in out
     code, out = invoke("db", "reindex", "--verify", "--db-path", str(db_file))
     assert code == 0
+    assert "search indexes verified" in out
+    code, out = invoke("db", "reindex", "--db-path", str(db_file))
+    assert code == 0
     assert "verified=True" in out
 
     # All write-mutating db commands exit cleanly with EXIT_LOCKED (75) when sync_lock is held
@@ -496,3 +499,130 @@ def test_db_suppress_unsuppress_and_reindex(tmp_path: Path) -> None:
             locked_code, locked_out = invoke(*subcmd)
             assert locked_code == cli.EXIT_LOCKED, subcmd
             assert "another sync is running" in locked_out, subcmd
+        # Read-only parity verification does not contend on sync_lock
+        verify_code, verify_out = invoke("db", "reindex", "--verify", "--db-path", str(db_file))
+        assert verify_code == 0, verify_out
+        assert "search indexes verified" in verify_out
+
+
+def test_db_reindex_verify_parity_and_repair(tmp_path: Path) -> None:
+    from search_iwara.storage import CrawlStore
+    from tests.factories import make_detail, seed
+
+    db_file = tmp_path / "parity.sqlite3"
+    store = CrawlStore.open(db_file)
+    try:
+        seed(store, (make_detail(201, title="solar flare"), make_detail(202, title="lunar tide")))
+        row_202 = store.conn.execute("SELECT id FROM movies WHERE source_site_id = 202").fetchone()
+        assert row_202 is not None
+        movie_202_id = int(row_202["id"])
+    finally:
+        store.close()
+
+    # Clean DB passes --verify
+    code, out = invoke("db", "reindex", "--verify", "--db-path", str(db_file))
+    assert code == 0, out
+    assert "active=2" in out
+
+    # 1) Missing FTS5 row -> exit 1 without mutating the database
+    conn = sqlite3.connect(db_file)
+    try:
+        conn.execute("DELETE FROM movie_search WHERE rowid = ?", (movie_202_id,))
+        conn.commit()
+    finally:
+        conn.close()
+
+    code, out = invoke("db", "reindex", "--verify", "--db-path", str(db_file))
+    assert code == cli.EXIT_FAILURES
+    assert "movie_search drift" in out
+    assert "missing=1" in out
+
+    # Confirm --verify did NOT rebuild or restore the missing row
+    conn = sqlite3.connect(db_file)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM movie_search").fetchone()[0] == 1
+        # 2) Add extra FTS5 row and pending fts_dirty marker
+        conn.execute("INSERT INTO movie_search_short(rowid, terms) VALUES (9999, 'orphan')")
+        conn.execute(
+            "INSERT INTO app_meta(key, value) VALUES ('fts_dirty', '1') "
+            "ON CONFLICT(key) DO UPDATE SET value = '1'"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    code, out = invoke("db", "reindex", "--verify", "--db-path", str(db_file))
+    assert code == cli.EXIT_FAILURES
+    assert "fts_dirty" in out
+    assert "movie_search_short drift" in out
+    assert "extra=1" in out
+
+    # Confirm fts_dirty and extra row remain intact after --verify
+    conn = sqlite3.connect(db_file)
+    try:
+        assert conn.execute("SELECT value FROM app_meta WHERE key = 'fts_dirty'").fetchone()[0] == "1"
+        assert conn.execute("SELECT COUNT(*) FROM movie_search_short").fetchone()[0] == 3
+    finally:
+        conn.close()
+
+    # Plain `db reindex` repairs the drift and clears fts_dirty
+    code, out = invoke("db", "reindex", "--db-path", str(db_file))
+    assert code == 0, out
+    assert "search indexes rebuilt (verified=True)" in out
+
+    # Subsequent --verify passes
+    code, out = invoke("db", "reindex", "--verify", "--db-path", str(db_file))
+    assert code == 0, out
+    assert "search indexes verified" in out
+
+
+def test_db_reindex_verify_edge_cases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from search_iwara.storage import SCHEMA_VERSION
+
+    # Missing database file -> exit 1 and do NOT create an empty file
+    missing_db = tmp_path / "does-not-exist.sqlite3"
+    code, out = invoke("db", "reindex", "--verify", "--db-path", str(missing_db))
+    assert code == cli.EXIT_FAILURES
+    assert "does not exist" in out
+    assert not missing_db.exists()
+
+    # Older schema version -> exit 1 without migrating
+    old_db = tmp_path / "old.sqlite3"
+    conn = sqlite3.connect(old_db)
+    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION - 1}")
+    conn.close()
+    code, out = invoke("db", "reindex", "--verify", "--db-path", str(old_db))
+    assert code == cli.EXIT_FAILURES
+    assert f"schema v{SCHEMA_VERSION - 1}" in out
+    conn = sqlite3.connect(old_db)
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION - 1
+    conn.close()
+
+    # Newer schema version -> exit 1
+    future_db = tmp_path / "future.sqlite3"
+    conn = sqlite3.connect(future_db)
+    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
+    conn.close()
+    code, out = invoke("db", "reindex", "--verify", "--db-path", str(future_db))
+    assert code == cli.EXIT_FAILURES
+    assert f"v{SCHEMA_VERSION + 1}" in out
+
+    # Corrupt file (cannot open) -> exit 1
+    bad_db = tmp_path / "corrupt.sqlite3"
+    bad_db.write_bytes(b"not a sqlite database")
+    code, out = invoke("db", "reindex", "--verify", "--db-path", str(bad_db))
+    assert code == cli.EXIT_FAILURES
+    assert "cannot open database" in out
+
+    # Unexpected sqlite3.Error during parity check -> exit 1
+    valid_db = tmp_path / "valid.sqlite3"
+    code, _ = invoke("db", "migrate", "--db-path", str(valid_db))
+    assert code == 0
+
+    def fail_parity(_self: object) -> object:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(cli.CrawlStore, "verify_index_parity", fail_parity)
+    code, out = invoke("db", "reindex", "--verify", "--db-path", str(valid_db))
+    assert code == cli.EXIT_FAILURES
+    assert "search index verification failed" in out
