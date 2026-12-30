@@ -1125,3 +1125,57 @@ def test_sync_latest_replay_recovers_relisted_missing_movie_after_abort(store: C
     assert recovery_client.detail_calls == [14]
     assert store.conn.execute("SELECT status FROM movies WHERE source_site_id = 14").fetchone()[0] == "active"
     assert 14 in detailed_ids(store)
+
+
+def test_sync_full_resume_recovers_relisted_missing_movie_after_abort(store: CrawlStore):
+    ids = list(range(24, 0, -1))  # 8 pages of 3; page 2 = [21, 20, 19], page 4 = [15, 14, 13]
+    options = SyncOptions(detail_workers=1, list_prefetch_pages=2, commit_every=2, detail_max_attempts=2)
+
+    # Seed catalog where movie 20 (page 2) was previously marked missing.
+    asyncio.run(
+        SyncService(
+            store,
+            FakeClient(ids, failing_details={20: RemoteUnavailableError("u", 451)}),
+            options,
+        ).sync_full()
+    )
+    assert (
+        store.conn.execute("SELECT status FROM movies WHERE source_site_id = 20").fetchone()[0] == "missing"
+    )
+    assert total_movies(store) == 23
+    assert store.conn.execute("SELECT COUNT(*) FROM crawl_errors").fetchone()[0] == 0
+
+    # Start a new full pass: pages 1..4 succeed (re-listing movie 20 and advancing
+    # sync_full_last_completed_page to 4), then page 5 triggers ParserDriftError while
+    # detail workers are blocked.
+    class AbortOnPage5Client(FakeClient):
+        async def fetch_listing_page(self, page: int) -> ListingPage:
+            if page == 5:
+                return ListingPage(page, self.last_page, [])  # triggers ParserDriftError
+            return await super().fetch_listing_page(page)
+
+        async def fetch_movie_detail(self, source_site_id: int) -> MovieDetail:
+            await asyncio.sleep(3600)
+            return await super().fetch_movie_detail(source_site_id)
+
+    with pytest.raises(SyncAbortedError, match="parser drift"):
+        asyncio.run(SyncService(store, AbortOnPage5Client(ids), options).sync_full())
+    assert runs(store)[-1] == ("full", "failed")
+    assert store.get_state_int("sync_full_last_completed_page") == 4
+    assert store.conn.execute(
+        "SELECT status, detail_fetched_at FROM movies WHERE source_site_id = 20"
+    ).fetchone()[:2] == ("missing", None)
+
+    # Resume sync_full cleanly: starts at page 4 (never re-visiting page 2), yet
+    # movies_missing_detail() recovers re-listed movie 20 to active and restores search visibility.
+    recovery_client = FakeClient(ids)
+    recovery_summary = asyncio.run(SyncService(store, recovery_client, options).sync_full())
+    assert recovery_summary.clean
+    assert recovery_client.page_calls == [4, 5, 6, 7, 8]
+    assert recovery_client.detail_calls == [20]
+    assert store.conn.execute("SELECT status FROM movies WHERE source_site_id = 20").fetchone()[0] == "active"
+    assert 20 in detailed_ids(store)
+    assert total_movies(store) == 24
+    assert store.conn.execute("SELECT COUNT(*) FROM crawl_errors").fetchone()[0] == 0
+    hits = SearchStore(store.conn).search(SearchFilters(q="movie 20"), page=1, page_size=10, max_results=100)
+    assert [movie.source_site_id for movie in hits.items] == [20]
