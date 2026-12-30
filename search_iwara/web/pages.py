@@ -53,6 +53,7 @@ from .context import (
     apply_lang_cookie,
     base_context,
     facet_workbench,
+    filtered_facet_workbench,
     not_modified,
     page_etag,
     pagination,
@@ -416,7 +417,9 @@ def _resolve_workbench(
             "authors": [*filters.author_any, *filters.author_not],
             "origins": [*filters.origin_any, *filters.origin_not],
         }
-        raw_wb, sampled = search.facet_counts(filters, limit=5, pinned=pinned)
+        raw_wb, sampled = filtered_facet_workbench(
+            state, search, filters=filters, query=query, pinned=pinned, limit=5
+        )
         note = tr("workbench.sampled_note" if sampled else "workbench.filtered_note")
         return _build_workbench(raw_wb, filters, query), note
     return _build_workbench(facet_workbench(state, rankings), filters, query), tr("workbench.corpus_note")
