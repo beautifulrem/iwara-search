@@ -117,6 +117,65 @@ def taxonomy_app_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
     thread.join(timeout=10)
 
 
+@pytest.fixture(scope="module")
+def ambiguous_authors_app_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
+    db = tmp_path_factory.mktemp("e2e_ambiguous_authors") / "ambiguous_authors.sqlite3"
+    store = CrawlStore.open(db)
+    seed(
+        store,
+        (
+            make_detail(
+                910,
+                title="ambiguous english clip one",
+                author=(81, "Author Alpha"),
+                tags=[(31, "Tag Alpha")],
+                views=1200,
+                favorites=200,
+            ),
+            make_detail(
+                911,
+                title="ambiguous english clip two",
+                author=(82, "Author Beta"),
+                tags=[(31, "Tag Alpha")],
+                views=900,
+                favorites=150,
+            ),
+            make_detail(
+                912,
+                title="中文歧义作者作品一",
+                author=(83, "星野爱"),
+                tags=[(32, "Tag Beta")],
+                views=1100,
+                favorites=180,
+            ),
+            make_detail(
+                913,
+                title="中文歧义作者作品二",
+                author=(84, "星野梦"),
+                tags=[(32, "Tag Beta")],
+                views=800,
+                favorites=120,
+            ),
+        ),
+    )
+    store.close()
+
+    port = _free_port()
+    server = uvicorn.Server(
+        uvicorn.Config(create_app(get_settings(db_path=db)), port=port, log_level="warning")
+    )
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 15
+    while not server.started:
+        if time.monotonic() > deadline:
+            raise RuntimeError("ambiguous authors server did not start")
+        time.sleep(0.05)
+    yield f"http://127.0.0.1:{port}"
+    server.should_exit = True
+    thread.join(timeout=10)
+
+
 def hermetic(target: BrowserContext | Page, app_url: str) -> None:
     """Serve only the app under test: every other request (e.g. the fixture thumbnails on
     oreno3d.com) gets an immediate 404, so results never depend on the network."""
