@@ -99,7 +99,8 @@ See [docs/benchmarks.md](benchmarks.md) and [docs/adr/](adr/) for measured laten
 |---|---|
 | `sync_full_target_last_page` | Total listing pages reported by the upstream site at the start of the active full crawl |
 | `sync_full_last_completed_page` | Highest listing page completed contiguously without gaps |
-| `sync_full_round_started_at` | Timestamp when the current full crawl started at page 1 (used for overlap verification on resume) |
+| `sync_full_boundary_movie_ids` | Bounded rolling window of movie IDs from contiguously completed full-sync pages (used to anchor resume backtracking) |
+| `sync_full_round_started_at` | Timestamp when the current full crawl started at page 1 (used as legacy fallback for overlap verification on resume) |
 | `sync_latest_last_checked_page` | Last listing page inspected by the most recent `sync latest` run |
 
 ## Sync Pipeline
@@ -108,7 +109,7 @@ See [docs/benchmarks.md](benchmarks.md) and [docs/adr/](adr/) for measured laten
 
 `sync latest` scans from page 1 and stops after `--stable-pages` consecutive pages containing no unseen movie IDs (or at `--max-pages` / 3 consecutive listing errors). It then replays due failed listing pages from `crawl_errors` (with a bounded forward neighbor overlap) and queues newly discovered movies, due detail retries from `crawl_errors`, a bounded batch of new or re-listed movies still awaiting details without a recorded detail error, and up to `SEARCH_IWARA_DETAIL_REFRESH_LIMIT` recently published works whose details are older than `SEARCH_IWARA_DETAIL_REFRESH_AFTER_HOURS`. Whenever the initial scan or a replay repairs a failed page, it records the forward overlap in `crawl_state` in the same transaction that clears the error. This keeps unfinished pages available for the next run after a page limit or an interruption. A re-listed missing movie stays hidden until its detail fetch succeeds.
 
-`sync full` scans the catalogue in prefetch batches, advancing `sync_full_last_completed_page` only across contiguous successes. On resume, it steps back `SEARCH_IWARA_RESUME_OVERLAP_PAGES` (default `1`) and walks back up to 50 pages if upstream deletions shifted listings ahead of the checkpoint.
+`sync full` scans the catalogue in prefetch batches, advancing `sync_full_last_completed_page` and updating the bounded `sync_full_boundary_movie_ids` window only across contiguous successes (clearing the window when a new round starts at page 1 and freezing both on any listing page failure). On resume, it steps back `SEARCH_IWARA_RESUME_OVERLAP_PAGES` (default `1`) and walks back up to 50 pages—stepping through empty beyond-end pages and clamping to any smaller reported `last_page`—until a non-empty page overlaps the saved boundary movie IDs (falling back to `sync_full_round_started_at` for legacy checkpoints).
 
 ### Detail Workers, Suppression & Network Bounds
 

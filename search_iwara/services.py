@@ -32,7 +32,9 @@ logger = logging.getLogger(__name__)
 SyncMode = Literal["full", "latest"]
 STATE_FULL_TARGET = "sync_full_target_last_page"
 STATE_FULL_COMPLETED = "sync_full_last_completed_page"
+STATE_FULL_BOUNDARY_IDS = "sync_full_boundary_movie_ids"  # bounded rolling window of pre-gap movie ids
 STATE_FULL_ROUND_STARTED = "sync_full_round_started_at"  # when the current full round began at page 1
+MAX_FULL_BOUNDARY_IDS = 200
 MAX_RESUME_BACKTRACK_PAGES = 50
 STATE_LATEST_CHECKED = "sync_latest_last_checked_page"
 STATE_LATEST_REPLAY_OVERLAP = "sync_latest_replay_overlap_pages"
@@ -379,31 +381,71 @@ class SyncService:
         # Step back a little: deletions upstream shift items towards page 1.
         return max(1, completed + 1 - self.options.resume_overlap_pages)
 
+    def _load_full_boundary_ids(self) -> list[int]:
+        raw = self.store.get_state(STATE_FULL_BOUNDARY_IDS)
+        if not raw:
+            return []
+        return [int(part) for part in raw.split(",") if ASCII_DIGITS_RE.fullmatch(part)]
+
+    @staticmethod
+    def _merge_boundary_ids(existing: list[int], page_ids: list[int]) -> list[int]:
+        seen = set(page_ids)
+        merged = [mid for mid in existing if mid not in seen]
+        merged.extend(dict.fromkeys(page_ids))
+        return merged[-MAX_FULL_BOUNDARY_IDS:]
+
+    def _has_resume_overlap(
+        self, listing: ListingPage, boundary_ids: set[int], pass_started: str | None
+    ) -> bool:
+        if not listing.items:
+            return False
+        if boundary_ids:
+            return any(item.source_site_id in boundary_ids for item in listing.items)
+        return bool(
+            pass_started
+            and self.store.any_listed_since([item.source_site_id for item in listing.items], pass_started)
+        )
+
     async def _align_resume(self, page: int, listing: ListingPage) -> tuple[int, ListingPage]:
-        """Walk back until the resume page contains a movie already listed in this full pass.
+        """Walk back until the resume page contains a movie from the contiguous pre-gap checkpoint.
 
         The listing is ordered by publish time, not by id, so ids cannot tell where we are.
-        What can: every listed movie gets ``list_seen_at``. If *none* of the movies on the resume
-        page was seen since the pass started, deletions upstream pushed unseen movies onto earlier
-        pages and resuming here would skip them; step back until the pages overlap again.
+        Instead, each contiguously completed page records its movie ids in ``crawl_state`` (frozen
+        on any listing failure). If the resume page is empty (catalog shrank past the checkpoint)
+        or contains none of those saved boundary ids, deletions upstream pushed unseen movies onto
+        earlier pages; step back—clamping to any smaller reported ``last_page``—until a non-empty
+        page overlaps the boundary window (or fall back to ``list_seen_at`` for legacy checkpoints).
         Insertions upstream push seen movies *onto* the resume page, so they never cause a step.
         """
 
+        boundary_ids = set(self._load_full_boundary_ids())
         pass_started = self.store.get_state(STATE_FULL_ROUND_STARTED)
+        initial_page = page
         steps = 0
         while (
-            pass_started
+            (boundary_ids or pass_started)
             and page > 1
-            and listing.items
-            and not self.store.any_listed_since([item.source_site_id for item in listing.items], pass_started)
+            and not self._has_resume_overlap(listing, boundary_ids, pass_started)
             and steps < MAX_RESUME_BACKTRACK_PAGES
         ):
-            page -= 1
+            page = max(1, min(page - 1, listing.last_page))
             steps += 1
             listing = await self.client.fetch_listing_page(page)
         if steps:
-            logger.info("resume moved back %d page(s) to stay contiguous", steps, extra={"page": page})
+            logger.info(
+                "resume moved back %d page(s) to stay contiguous",
+                initial_page - page,
+                extra={"page": page},
+            )
         return page, listing
+
+    def _init_full_round(self, first_page: int) -> list[int]:
+        if first_page == 1:
+            with self.store.transaction():
+                self.store.set_state(STATE_FULL_ROUND_STARTED, utc_now())
+                self.store.set_state(STATE_FULL_BOUNDARY_IDS, "")
+            return []
+        return self._load_full_boundary_ids()
 
     async def _sync_full(
         self,
@@ -414,9 +456,7 @@ class SyncService:
         progress: SyncProgress | None,
     ) -> None:
         first_page = self._resume_page(start_page)
-        if first_page == 1:
-            with self.store.transaction():
-                self.store.set_state(STATE_FULL_ROUND_STARTED, utc_now())
+        boundary_ids = self._init_full_round(first_page)
         first = await self.client.fetch_listing_page(first_page)
         if start_page is None:
             first_page, first = await self._align_resume(first_page, first)
@@ -454,8 +494,14 @@ class SyncService:
                         ids, _ = self._persist_listing(outcome, summary)
                         await pipeline.submit(ids)
                         if not checkpoint_frozen:
+                            boundary_ids = self._merge_boundary_ids(
+                                boundary_ids, [item.source_site_id for item in outcome.items]
+                            )
                             with self.store.transaction():
                                 self.store.set_state(STATE_FULL_COMPLETED, page)
+                                self.store.set_state(
+                                    STATE_FULL_BOUNDARY_IDS, ",".join(str(mid) for mid in boundary_ids)
+                                )
                     if progress is not None:
                         progress.on_page_done(
                             mode="full",
