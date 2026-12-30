@@ -282,7 +282,13 @@ class SyncService:
     # --- shared helpers ----------------------------------------------------------------------
 
     def _persist_listing(
-        self, listing: ListingPage, summary: SyncSummary, *, track_overlap: bool = False
+        self,
+        listing: ListingPage,
+        summary: SyncSummary,
+        *,
+        track_overlap: bool = False,
+        clamped_from: int | None = None,
+        succeeded_pages: set[int] | None = None,
     ) -> tuple[list[int], bool]:
         """Upsert one listing page; returns (ids needing details, page had new movies)."""
 
@@ -304,21 +310,44 @@ class SyncService:
             repaired = self.store.clear_error(
                 entity_type="listing", entity_id=str(listing.page), operation="list"
             )
+            if clamped_from is not None and clamped_from > listing.last_page:
+                repaired = (
+                    self.store.clear_error(
+                        entity_type="listing", entity_id=str(clamped_from), operation="list"
+                    )
+                    or repaired
+                )
             if track_overlap:
-                self._checkpoint_overlap(listing, repaired=repaired)
+                self._checkpoint_overlap(listing, repaired=repaired, succeeded_pages=succeeded_pages)
         return detail_ids, has_new
 
-    def _record_page_failure(self, page: int, error: BaseException, summary: SyncSummary) -> None:
+    def _record_page_failure(
+        self,
+        page: int,
+        error: BaseException,
+        summary: SyncSummary,
+        *,
+        also_page: int | None = None,
+    ) -> None:
         summary.failed_pages += 1
         logger.warning("listing page %d failed: %s: %s", page, type(error).__name__, error)
+        url = self.client.listing_url(page)
         with self.store.transaction():
             self.store.log_error(
                 entity_type="listing",
                 entity_id=str(page),
                 operation="list",
-                url=self.client.listing_url(page),
+                url=url,
                 error=error,
             )
+            if also_page is not None and also_page != page:
+                self.store.log_error(
+                    entity_type="listing",
+                    entity_id=str(also_page),
+                    operation="list",
+                    url=url,
+                    error=error,
+                )
 
     def _retry_backlog(self) -> list[int]:
         return self.store.retryable_failed_movie_ids(max_attempts=self.options.detail_max_attempts)
@@ -497,6 +526,7 @@ class SyncService:
         consecutive_failures = 0
         known_last_page: int | None = None  # unknown until a listing page parses
         visited_pages: set[int] = set()
+        succeeded_pages: set[int] = set()
         page = 1
         async with _DetailPipeline(self.store, self.client, summary, self.options, progress) as pipeline:
             while stable_pages < stable_page_limit:
@@ -516,7 +546,10 @@ class SyncService:
                         break
                 else:
                     consecutive_failures = 0
-                    ids, has_new = self._persist_listing(listing, summary, track_overlap=True)
+                    ids, has_new = self._persist_listing(
+                        listing, summary, track_overlap=True, succeeded_pages=succeeded_pages
+                    )
+                    succeeded_pages.add(page)
                     await pipeline.submit(ids)
                     # "Stable" means no *new* movies: counters on recent pages change constantly.
                     stable_pages = 0 if has_new else stable_pages + 1
@@ -541,6 +574,7 @@ class SyncService:
                 summary,
                 pipeline,
                 visited_pages=visited_pages,
+                succeeded_pages=succeeded_pages,
                 known_last_page=known_last_page,
                 consecutive_failures=consecutive_failures,
                 max_pages=max_pages,
@@ -568,22 +602,88 @@ class SyncService:
         with self.store.transaction():
             self.store.set_state(STATE_LATEST_REPLAY_OVERLAP, ",".join(str(page) for page in pages))
 
-    def _forward_overlap(self, page: int, last_page: int) -> range:
-        end = min(last_page, page + self.options.listing_replay_overlap_pages)
-        return range(page + 1, end + 1)
+    def _replay_overlap(self, page: int, last_page: int) -> list[int]:
+        overlap = self.options.listing_replay_overlap_pages
+        if overlap <= 0 or last_page < 1:
+            return []
+        start = max(1, page - overlap)
+        end = min(last_page, page + overlap)
+        return [neighbor for neighbor in range(start, end + 1) if neighbor != page]
 
-    def _checkpoint_overlap(self, listing: ListingPage, *, repaired: bool) -> None:
-        # Commit the next pages in the same transaction that clears the error.
+    def _checkpoint_overlap_pages(
+        self,
+        page: int,
+        last_page: int,
+        *,
+        repaired: bool,
+        succeeded_pages: set[int] | None = None,
+    ) -> None:
+        # Commit neighbor overlap pages in the same transaction that clears the error.
         # A stable-page stop, interrupted progress callback, or process exit can
         # otherwise lose shifted movies even when the main scan made the repair.
         previous = self._load_deferred_replay_overlap()
-        if not repaired and listing.page not in previous:
+        if not repaired and page not in previous:
             return
         remaining = set(previous)
-        remaining.discard(listing.page)
+        remaining.discard(page)
         if repaired:
-            remaining.update(self._forward_overlap(listing.page, listing.last_page))
+            neighbors = self._replay_overlap(page, last_page)
+            if succeeded_pages:
+                neighbors = [neighbor for neighbor in neighbors if neighbor not in succeeded_pages]
+            remaining.update(neighbors)
         self._save_deferred_replay_overlap(sorted(remaining))
+
+    def _checkpoint_overlap(
+        self,
+        listing: ListingPage,
+        *,
+        repaired: bool,
+        succeeded_pages: set[int] | None = None,
+    ) -> None:
+        self._checkpoint_overlap_pages(
+            listing.page,
+            listing.last_page,
+            repaired=repaired,
+            succeeded_pages=succeeded_pages,
+        )
+
+    def _resolve_clamped_listing_error(
+        self,
+        stale_page: int,
+        *,
+        target: int,
+        last_page: int,
+        succeeded_pages: set[int],
+    ) -> None:
+        with self.store.transaction():
+            repaired = self.store.clear_error(
+                entity_type="listing", entity_id=str(stale_page), operation="list"
+            )
+            if repaired:
+                self._checkpoint_overlap_pages(
+                    target,
+                    last_page,
+                    repaired=True,
+                    succeeded_pages=succeeded_pages,
+                )
+
+    def _resolve_replay_target(
+        self,
+        page: int,
+        *,
+        due_set: set[int],
+        known_last_page: int | None,
+        ineligible_pages: set[int],
+    ) -> tuple[int, int | None] | None:
+        if known_last_page is not None and page > known_last_page:
+            if page not in due_set or known_last_page < 1:
+                return None
+            target, clamped_from = known_last_page, page
+        else:
+            target, clamped_from = page, None
+        if target in ineligible_pages:
+            return None
+        return target, clamped_from
 
     async def _replay_failed_listing_pages(
         self,
@@ -591,6 +691,7 @@ class SyncService:
         pipeline: _DetailPipeline,
         *,
         visited_pages: set[int],
+        succeeded_pages: set[int],
         known_last_page: int | None,
         consecutive_failures: int,
         max_pages: int | None,
@@ -603,7 +704,7 @@ class SyncService:
         due_set = set(due_pages)
         ineligible_pages = self.store.failed_listing_pages() - due_set
         pending = deque(due_pages)
-        pending.extend(deferred_overlap)
+        pending.extend(page for page in deferred_overlap if page not in due_set)
         try:
             while pending:
                 if consecutive_failures >= MAX_CONSECUTIVE_PAGE_FAILURES:
@@ -611,29 +712,47 @@ class SyncService:
                 if max_pages is not None and summary.pages_checked >= max_pages:
                     break
                 page = pending.popleft()
-                if page in visited_pages or page in ineligible_pages:
+                resolved = self._resolve_replay_target(
+                    page,
+                    due_set=due_set,
+                    known_last_page=known_last_page,
+                    ineligible_pages=ineligible_pages,
+                )
+                if resolved is None:
                     continue
-                if known_last_page is not None and page > known_last_page:
+                target, clamped_from = resolved
+                if target in visited_pages:
+                    if clamped_from is not None and known_last_page is not None and target in succeeded_pages:
+                        self._resolve_clamped_listing_error(
+                            clamped_from,
+                            target=target,
+                            last_page=known_last_page,
+                            succeeded_pages=succeeded_pages,
+                        )
+                        pending.extendleft(reversed(self._replay_overlap(target, known_last_page)))
                     continue
                 ids, known_last_page, consecutive_failures = await self._fetch_replay_page(
-                    page,
+                    target,
                     summary=summary,
                     known_last_page=known_last_page,
                     consecutive_failures=consecutive_failures,
+                    clamped_from=clamped_from,
+                    succeeded_pages=succeeded_pages,
                 )
-                visited_pages.add(page)
+                visited_pages.add(target)
                 if progress is not None:
                     progress.on_page_done(
                         mode="latest",
-                        page=page,
+                        page=target,
                         pages_checked=summary.pages_checked,
                         stable_pages=None,
                         stable_limit=None,
                     )
                 if ids is None:
                     continue
+                succeeded_pages.add(target)
                 if page in due_set and known_last_page is not None:
-                    pending.extendleft(reversed(self._forward_overlap(page, known_last_page)))
+                    pending.extendleft(reversed(self._replay_overlap(target, known_last_page)))
                 await pipeline.submit(self.store.without_detail_errors(ids))
         finally:
             # Re-read the committed queue, including repairs completed just before
@@ -656,20 +775,28 @@ class SyncService:
         summary: SyncSummary,
         known_last_page: int | None,
         consecutive_failures: int,
+        clamped_from: int | None = None,
+        succeeded_pages: set[int] | None = None,
     ) -> tuple[list[int] | None, int | None, int]:
         summary.pages_checked += 1
         ids: list[int] | None = None
         try:
             listing = await self.client.fetch_listing_page(page)
-            ids, _ = self._persist_listing(listing, summary, track_overlap=True)
+            ids, _ = self._persist_listing(
+                listing,
+                summary,
+                track_overlap=True,
+                clamped_from=clamped_from,
+                succeeded_pages=succeeded_pages,
+            )
         except ParserDriftError as exc:
             # Record backoff before aborting so one bad replay cannot block every subsequent run.
-            self._record_page_failure(page, exc, summary)
+            self._record_page_failure(page, exc, summary, also_page=clamped_from)
             raise
         except RobotsUnavailableError:
             raise
         except CrawlerError as exc:
-            self._record_page_failure(page, exc, summary)
+            self._record_page_failure(page, exc, summary, also_page=clamped_from)
             consecutive_failures += 1
             if consecutive_failures >= MAX_CONSECUTIVE_PAGE_FAILURES:
                 logger.error("stopping replay after %d consecutive listing failures", consecutive_failures)

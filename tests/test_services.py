@@ -562,11 +562,11 @@ def test_sync_latest_replay_forward_overlap_recovers_shifted_movies(store: Crawl
     latest(store, FakeClient(shifted_ids), stable_page_limit=2)
     assert {15, 14, 13}.isdisjoint(detailed_ids(store))
 
-    # Once listing:4 is due, replaying page 4 + forward overlap page 5 recovers all shifted movies.
+    # Once listing:4 is due, replaying page 4 + symmetric overlap pages 3 and 5 recovers all shifted movies.
     store.conn.execute("UPDATE crawl_errors SET next_retry_at = '2000-01-01T00:00:00+00:00'")
     client = FakeClient(shifted_ids)
     summary = latest(store, client, stable_page_limit=2)
-    assert client.page_calls == [1, 2, 4, 5]
+    assert client.page_calls == [1, 2, 4, 3, 5]
     assert summary.clean
     assert {15, 14, 13} <= detailed_ids(store)
     assert total_movies(store) == 26
@@ -617,7 +617,7 @@ def test_overlap_write_failure_rolls_back_listing_repair(store: CrawlStore):
     store.conn.execute("DROP TRIGGER fail_overlap")
     followup = FakeClient(ids)
     latest(store, followup, stable_page_limit=2)
-    assert followup.page_calls == [1, 2, 4, 5]
+    assert followup.page_calls == [1, 2, 4, 3, 5]
     assert detailed_ids(store) == set(ids)
 
 
@@ -777,7 +777,7 @@ def test_sync_latest_replay_neighbor_respects_backoff_attempt_cap_and_last_page(
     backoff_client = FakeClient(ids)
     summary = asyncio.run(SyncService(store, backoff_client, options).sync_latest(stable_page_limit=2))
     assert summary.clean
-    assert backoff_client.page_calls == [1, 2, 4]
+    assert backoff_client.page_calls == [1, 2, 4, 3]
     assert {15, 14, 13} <= detailed_ids(store)
     assert {12, 11, 10}.isdisjoint(detailed_ids(store))
     assert (
@@ -809,10 +809,10 @@ def test_sync_latest_replay_neighbor_respects_backoff_attempt_cap_and_last_page(
     capped_client = FakeClient(ids)
     summary = asyncio.run(SyncService(store, capped_client, options).sync_latest(stable_page_limit=2))
     assert summary.clean
-    assert capped_client.page_calls == [1, 2, 4]
+    assert capped_client.page_calls == [1, 2, 4, 3]
     assert {12, 11, 10}.isdisjoint(detailed_ids(store))
 
-    # Case 3: Healthy neighbor page 5 remains eligible, while due page 10 (> known_last_page=8) is skipped.
+    # Case 3: Healthy neighbor page 5 remains eligible, while due page 10 (> known_last_page=8) clamps to 8.
     with store.transaction():
         store.clear_error(entity_type="listing", entity_id="5", operation="list")
         for page in ("4", "10"):
@@ -829,7 +829,8 @@ def test_sync_latest_replay_neighbor_respects_backoff_attempt_cap_and_last_page(
     bounded_client = FakeClient(ids)
     summary = asyncio.run(SyncService(store, bounded_client, options).sync_latest(stable_page_limit=2))
     assert summary.clean
-    assert bounded_client.page_calls == [1, 2, 4, 5]
+    assert bounded_client.page_calls == [1, 2, 4, 3, 5, 8, 7]
+    assert store.failed_listing_pages() == set()
     assert {12, 11, 10} <= detailed_ids(store)
 
 
@@ -977,7 +978,7 @@ def test_replay_defers_failed_details_to_the_retry_queue(store: CrawlStore):
     healed = FakeClient(ids)
     summary = latest(store, healed, stable_page_limit=2)
     assert summary.clean
-    assert healed.page_calls == [1, 2, 4, 5]
+    assert healed.page_calls == [1, 2, 4, 3, 5]
     assert sorted(healed.detail_calls) == [10, 13, 14, 15]
     assert {row[0] for row in store.conn.execute("SELECT entity_id FROM crawl_errors")} == {"11", "12"}
 
@@ -1125,3 +1126,378 @@ def test_sync_latest_replay_recovers_relisted_missing_movie_after_abort(store: C
     assert recovery_client.detail_calls == [14]
     assert store.conn.execute("SELECT status FROM movies WHERE source_site_id = 14").fetchone()[0] == "active"
     assert 14 in detailed_ids(store)
+
+
+def _active_catalog_snapshot(store: CrawlStore) -> dict[str, object]:
+    movies = [
+        tuple(row)
+        for row in store.conn.execute(
+            """
+            SELECT m.source_site_id, m.title, m.status, m.published_at, m.view_count,
+                   m.favorite_count, a.source_site_id, m.detail_fetched_at IS NOT NULL
+            FROM movies m
+            LEFT JOIN authors a ON a.id = m.author_id
+            WHERE m.status = 'active'
+            ORDER BY m.source_site_id
+            """
+        )
+    ]
+    stats = [
+        tuple(row)
+        for row in store.conn.execute(
+            """
+            SELECT kind, source_id, name, movie_count, total_views, total_favorites, popularity
+            FROM entity_stats ORDER BY kind, source_id
+            """
+        )
+    ]
+    active_meta = store.conn.execute("SELECT value FROM app_meta WHERE key = 'active_movies'").fetchone()[0]
+    return {"movies": movies, "entity_stats": stats, "active_movies": active_meta}
+
+
+def _assert_no_duplicate_relations(store: CrawlStore) -> None:
+    for table, col in (
+        ("movie_tags", "tag_id"),
+        ("movie_origins", "origin_id"),
+        ("movie_characters", "character_id"),
+    ):
+        total_rows = store.conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+        distinct_rows = store.conn.execute(
+            f"SELECT COUNT(*) FROM (SELECT DISTINCT movie_id, {col} FROM {table})"
+        ).fetchone()[0]
+        assert total_rows == distinct_rows
+
+
+def test_sync_latest_replay_backward_overlap_recovers_deletion_drift_and_matches_sync_full(tmp_path: Path):
+    from search_iwara.storage.search_index import verify_indexes
+
+    ids = list(range(24, 0, -1))  # 8 pages of 3; page 5 holds [12, 11, 10]
+    deleted = (24, 23, 22)
+    shifted_ids = list(range(21, 0, -1))  # 7 pages of 3; page 4 now holds [12, 11, 10]
+
+    baseline = _open_store(tmp_path / "baseline.sqlite3")
+    latest_store = _open_store(tmp_path / "latest.sqlite3")
+    try:
+        assert full(baseline, RichFakeClient(shifted_ids)).clean
+        assert total_movies(baseline) == 21
+
+        # Run 1: page 5 fails and the 3 soon-to-be-deleted head movies already return 404.
+        run1 = latest(
+            latest_store,
+            RichFakeClient(
+                ids,
+                failing_pages={5},
+                failing_details={
+                    mid: RemoteNotFoundError(f"https://oreno3d.com/movies/{mid}", 404) for mid in deleted
+                },
+            ),
+            stable_page_limit=3,
+        )
+        assert run1.failed_pages == 1
+        assert latest_store.failed_listing_pages() == {5}
+        assert (
+            latest_store.conn.execute("SELECT value FROM app_meta WHERE key = 'active_movies'").fetchone()[0]
+            == "18"
+        )
+        assert {12, 11, 10}.isdisjoint(detailed_ids(latest_store))
+
+        # Expire backoff after the 3 upstream deletions shift [12, 11, 10] from page 5 onto page 4.
+        latest_store.conn.execute(
+            "UPDATE crawl_errors SET next_retry_at = '2000-01-01T00:00:00+00:00' "
+            "WHERE entity_type = 'listing' AND operation = 'list'"
+        )
+        healed_client = RichFakeClient(shifted_ids)
+        run2 = latest(latest_store, healed_client, stable_page_limit=3)
+        assert run2.clean
+        assert healed_client.page_calls == [1, 2, 3, 5, 4, 6]
+        assert run2.new_movies == 3
+        assert run2.details_fetched == 3
+        assert latest_store.failed_listing_pages() == set()
+
+        # Full parity with fresh sync_full baseline across catalog, entity_stats, app_meta, and dual FTS5.
+        assert _active_catalog_snapshot(latest_store) == _active_catalog_snapshot(baseline)
+        assert _active_catalog_snapshot(latest_store)["active_movies"] == "21"
+
+        search_latest = SearchStore(latest_store.conn)
+        search_base = SearchStore(baseline.conn)
+        for mid in (12, 11, 10):
+            trigram_q = f"archive_m{mid:02d}"
+            got = [
+                m.source_site_id
+                for m in search_latest.search(
+                    SearchFilters(q=trigram_q), page=1, page_size=50, max_results=1000
+                ).items
+            ]
+            exp = [
+                m.source_site_id
+                for m in search_base.search(
+                    SearchFilters(q=trigram_q), page=1, page_size=50, max_results=1000
+                ).items
+            ]
+            assert got == exp == [mid]
+        short_got = sorted(
+            m.source_site_id
+            for m in search_latest.search(
+                SearchFilters(q="雪2"), page=1, page_size=50, max_results=1000
+            ).items
+        )
+        short_exp = sorted(
+            m.source_site_id
+            for m in search_base.search(SearchFilters(q="雪2"), page=1, page_size=50, max_results=1000).items
+        )
+        assert 12 in short_got
+        assert short_got == short_exp
+
+        # Repeated run after recovery fetches zero extra replay pages, zero duplicates, and passes verify_indexes.
+        idempotent_client = RichFakeClient(shifted_ids)
+        run3 = latest(latest_store, idempotent_client, stable_page_limit=3)
+        assert run3.clean
+        assert idempotent_client.page_calls == [1, 2, 3]
+        assert run3.new_movies == 0
+        assert run3.details_fetched == 0
+        assert (
+            latest_store.conn.execute("SELECT COUNT(*) FROM movies WHERE status = 'active'").fetchone()[0]
+            == 21
+        )
+        assert (
+            latest_store.conn.execute("SELECT COUNT(DISTINCT source_site_id) FROM movies").fetchone()[0]
+            == (latest_store.conn.execute("SELECT COUNT(*) FROM movies").fetchone()[0])
+        )
+        _assert_no_duplicate_relations(latest_store)
+        verify_indexes(latest_store.conn)
+    finally:
+        baseline.conn.close()
+        latest_store.conn.close()
+
+
+def test_sync_latest_replay_clamps_shrunk_tail_error_and_matches_sync_full(tmp_path: Path):
+    from search_iwara.storage.search_index import verify_indexes
+
+    ids = list(range(24, 0, -1))  # 8 pages of 3; page 8 holds [3, 2, 1]
+    deleted = (24, 23, 22)
+    shifted_ids = list(range(21, 0, -1))  # 7 pages of 3; page 7 now holds [3, 2, 1]
+
+    baseline = _open_store(tmp_path / "baseline.sqlite3")
+    latest_store = _open_store(tmp_path / "latest.sqlite3")
+    try:
+        assert full(baseline, RichFakeClient(shifted_ids)).clean
+
+        # Run 1: page 8 fails and the 3 soon-to-be-deleted head movies return 404.
+        run1 = latest(
+            latest_store,
+            RichFakeClient(
+                ids,
+                failing_pages={8},
+                failing_details={
+                    mid: RemoteNotFoundError(f"https://oreno3d.com/movies/{mid}", 404) for mid in deleted
+                },
+            ),
+            stable_page_limit=3,
+        )
+        assert run1.failed_pages == 1
+        assert latest_store.failed_listing_pages() == {8}
+        assert {3, 2, 1}.isdisjoint(detailed_ids(latest_store))
+
+        # Expire backoff after last_page shrinks from 8 to 7: due page 8 clamps to 7 and clears listing:8.
+        latest_store.conn.execute(
+            "UPDATE crawl_errors SET next_retry_at = '2000-01-01T00:00:00+00:00' "
+            "WHERE entity_type = 'listing' AND operation = 'list'"
+        )
+        healed_client = RichFakeClient(shifted_ids)
+        run2 = latest(latest_store, healed_client, stable_page_limit=3)
+        assert run2.clean
+        assert healed_client.page_calls == [1, 2, 3, 7, 6]
+        assert run2.new_movies == 3
+        assert run2.details_fetched == 3
+        assert (
+            latest_store.conn.execute(
+                "SELECT COUNT(*) FROM crawl_errors WHERE entity_type = 'listing'"
+            ).fetchone()[0]
+            == 0
+        )
+
+        # Exact parity with fresh sync_full baseline across catalog, entity_stats, app_meta, and dual FTS5.
+        assert _active_catalog_snapshot(latest_store) == _active_catalog_snapshot(baseline)
+        assert _active_catalog_snapshot(latest_store)["active_movies"] == "21"
+
+        search_latest = SearchStore(latest_store.conn)
+        search_base = SearchStore(baseline.conn)
+        for mid in (3, 2, 1):
+            trigram_q = f"archive_m{mid:02d}"
+            got = [
+                m.source_site_id
+                for m in search_latest.search(
+                    SearchFilters(q=trigram_q), page=1, page_size=50, max_results=1000
+                ).items
+            ]
+            exp = [
+                m.source_site_id
+                for m in search_base.search(
+                    SearchFilters(q=trigram_q), page=1, page_size=50, max_results=1000
+                ).items
+            ]
+            assert got == exp == [mid]
+        short_got = sorted(
+            m.source_site_id
+            for m in search_latest.search(
+                SearchFilters(q="風3"), page=1, page_size=50, max_results=1000
+            ).items
+        )
+        short_exp = sorted(
+            m.source_site_id
+            for m in search_base.search(SearchFilters(q="風3"), page=1, page_size=50, max_results=1000).items
+        )
+        assert 3 in short_got
+        assert short_got == short_exp
+
+        # Repeated run after recovery fetches zero extra replay pages and passes verify_indexes.
+        idempotent_client = RichFakeClient(shifted_ids)
+        run3 = latest(latest_store, idempotent_client, stable_page_limit=3)
+        assert run3.clean
+        assert idempotent_client.page_calls == [1, 2, 3]
+        assert run3.new_movies == 0
+        assert run3.details_fetched == 0
+        _assert_no_duplicate_relations(latest_store)
+        verify_indexes(latest_store.conn)
+    finally:
+        baseline.conn.close()
+        latest_store.conn.close()
+
+
+def test_clamped_shrunk_tail_already_visited_and_backoff_guards(store: CrawlStore):
+    ids = list(range(24, 0, -1))  # 8 pages of 3
+    shifted_ids = list(range(21, 0, -1))  # 7 pages of 3
+    latest(store, FakeClient(ids, failing_pages={8}), stable_page_limit=3)
+    assert store.failed_listing_pages() == {8}
+
+    # 1) When clamped fetch of page 7 fails, backoff is recorded for both 7 and 8 without clearing listing:8.
+    store.conn.execute("UPDATE crawl_errors SET next_retry_at = '2000-01-01T00:00:00+00:00'")
+    failing_clamp = FakeClient(shifted_ids, failing_pages={7})
+    summary = latest(store, failing_clamp, stable_page_limit=2)
+    assert failing_clamp.page_calls == [1, 2, 7]
+    assert summary.failed_pages == 1
+    assert store.failed_listing_pages() == {7, 8}
+    assert store.retryable_failed_listing_pages(max_attempts=OPTIONS.detail_max_attempts) == []
+
+    # 2) While page 7 is in backoff (ineligible), making listing:8 due alone must not bypass page 7's backoff.
+    store.conn.execute(
+        "UPDATE crawl_errors SET next_retry_at = '2000-01-01T00:00:00+00:00' "
+        "WHERE entity_type = 'listing' AND entity_id = '8'"
+    )
+    gated_client = FakeClient(shifted_ids)
+    assert latest(store, gated_client, stable_page_limit=2).clean
+    assert gated_client.page_calls == [1, 2]
+    assert store.failed_listing_pages() == {7, 8}
+
+    # 3) If main scan visits page 7 and page 7 fails in this run, listing:8 must NOT be cleared.
+    store.conn.execute("DELETE FROM crawl_errors WHERE entity_type = 'listing' AND entity_id = '7'")
+    fail_in_scan = FakeClient(shifted_ids, failing_pages={7})
+    assert latest(store, fail_in_scan, stable_page_limit=8).failed_pages == 1
+    assert fail_in_scan.page_calls == [1, 2, 3, 4, 5, 6, 7]
+    assert store.failed_listing_pages() == {7, 8}
+
+    # 4) If main scan visits and succeeds on page 7, due listing:8 resolves atomically without re-fetching page 7.
+    store.conn.execute("DELETE FROM crawl_errors WHERE entity_type = 'listing' AND entity_id = '7'")
+    store.conn.execute(
+        "UPDATE crawl_errors SET next_retry_at = '2000-01-01T00:00:00+00:00' "
+        "WHERE entity_type = 'listing' AND entity_id = '8'"
+    )
+    visited_client = FakeClient(shifted_ids)
+    assert latest(store, visited_client, stable_page_limit=8).clean
+    assert visited_client.page_calls == [1, 2, 3, 4, 5, 6, 7]
+    assert store.failed_listing_pages() == set()
+    assert {3, 2, 1} <= detailed_ids(store)
+
+
+def test_backward_overlap_and_clamped_tail_atomic_rollback_and_max_pages_resumption(store: CrawlStore):
+    ids = list(range(24, 0, -1))  # 8 pages of 3; page 5 = [12, 11, 10], page 8 = [3, 2, 1]
+    shifted_ids = list(range(21, 0, -1))  # 7 pages of 3; page 4 = [12, 11, 10], page 7 = [3, 2, 1]
+
+    # Seed with page 5 failing.
+    latest(store, FakeClient(ids, failing_pages={5}), stable_page_limit=2)
+    assert {12, 11, 10}.isdisjoint(detailed_ids(store))
+
+    # 1) Rollback: if saving sync_latest_replay_overlap_pages fails, listing:5 stays in crawl_errors.
+    store.conn.execute("UPDATE crawl_errors SET next_retry_at = '2000-01-01T00:00:00+00:00'")
+    store.conn.execute(
+        """
+        CREATE TEMP TRIGGER fail_overlap_insert BEFORE INSERT ON crawl_state
+        WHEN NEW.key = 'sync_latest_replay_overlap_pages'
+        BEGIN SELECT RAISE(ABORT, 'overlap checkpoint failed'); END
+        """
+    )
+    with pytest.raises(sqlite3.IntegrityError, match="overlap checkpoint failed"):
+        latest(store, FakeClient(shifted_ids), stable_page_limit=2)
+    assert store.failed_listing_pages() == {5}
+    assert {12, 11, 10}.isdisjoint(detailed_ids(store))
+    store.conn.execute("DROP TRIGGER fail_overlap_insert")
+
+    # 2) max_pages stops after replaying page 5 -> pending backward overlap page 4 survives for the next run.
+    capped = FakeClient(shifted_ids)
+    capped_summary = latest(store, capped, stable_page_limit=2, max_pages=3)
+    assert capped_summary.clean
+    assert capped.page_calls == [1, 2, 5]
+    assert store.failed_listing_pages() == set()
+    assert store.get_state("sync_latest_replay_overlap_pages") == "4,6"
+    assert {12, 11, 10}.isdisjoint(detailed_ids(store))
+
+    # Next uncapped run finishes backward overlap page 4 (recovering [12, 11, 10]) and forward overlap page 6.
+    resumed = FakeClient(shifted_ids)
+    resumed_summary = latest(store, resumed, stable_page_limit=2)
+    assert resumed_summary.clean
+    assert resumed.page_calls == [1, 2, 4, 6]
+    assert {12, 11, 10} <= detailed_ids(store)
+    assert store.get_state("sync_latest_replay_overlap_pages") == ""
+
+    # 3) Deferred overlap beyond a shrunk tail (not in due_set) is skipped and pruned cleanly.
+    with store.transaction():
+        store.set_state("sync_latest_replay_overlap_pages", "9")
+    pruned = FakeClient(shifted_ids)
+    assert latest(store, pruned, stable_page_limit=2).clean
+    assert pruned.page_calls == [1, 2]
+    assert store.get_state("sync_latest_replay_overlap_pages") == ""
+
+    # 3b) Atomic rollback on clamped shrunk-tail resolution keeps stale listing:8 in crawl_errors.
+    with store.transaction():
+        store.log_error(
+            entity_type="listing",
+            entity_id="8",
+            operation="list",
+            url="https://oreno3d.com/?page=8",
+            error=RetriesExhaustedError("u", 3, "HTTP 503"),
+        )
+    store.conn.execute("UPDATE crawl_errors SET next_retry_at = '2000-01-01T00:00:00+00:00'")
+    store.conn.execute(
+        """
+        CREATE TEMP TRIGGER fail_clamped_overlap BEFORE UPDATE ON crawl_state
+        WHEN NEW.key = 'sync_latest_replay_overlap_pages'
+        BEGIN SELECT RAISE(ABORT, 'clamped overlap failed'); END
+        """
+    )
+    with pytest.raises(sqlite3.IntegrityError, match="clamped overlap failed"):
+        latest(store, FakeClient(shifted_ids), stable_page_limit=2)
+    assert store.failed_listing_pages() == {8}
+    store.conn.execute("DROP TRIGGER fail_clamped_overlap")
+    clamped_followup = FakeClient(shifted_ids)
+    assert latest(store, clamped_followup, stable_page_limit=2).clean
+    assert clamped_followup.page_calls == [1, 2, 7, 6]
+    assert store.failed_listing_pages() == set()
+
+    # 4) Zero overlap configuration disables neighbor fetches cleanly.
+    with store.transaction():
+        store.log_error(
+            entity_type="listing",
+            entity_id="5",
+            operation="list",
+            url="https://oreno3d.com/?page=5",
+            error=RetriesExhaustedError("u", 3, "HTTP 503"),
+        )
+    store.conn.execute("UPDATE crawl_errors SET next_retry_at = '2000-01-01T00:00:00+00:00'")
+    zero_overlap_opts = SyncOptions(
+        detail_workers=2, list_prefetch_pages=2, commit_every=2, listing_replay_overlap_pages=0
+    )
+    zero_client = FakeClient(shifted_ids)
+    assert asyncio.run(
+        SyncService(store, zero_client, zero_overlap_opts).sync_latest(stable_page_limit=2)
+    ).clean
+    assert zero_client.page_calls == [1, 2, 5]
