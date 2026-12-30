@@ -24,7 +24,7 @@ from search_iwara.utils import (
     update_query_params,
 )
 from search_iwara.web.formatting import format_compact, format_timestamp, iso_datetime, relative_time
-from search_iwara.web.query import SearchParams
+from search_iwara.web.query import RankingParams, SearchParams
 
 # --- utils ------------------------------------------------------------------------------------
 
@@ -126,6 +126,16 @@ def test_search_params_are_lenient_inside_limits() -> None:
     assert filters.min_views is None
     assert filters.tag_any == [1, 2]
     assert SearchParams(sort="nonsense").sort == "published_desc"
+
+
+def test_sort_aliases_and_fallbacks() -> None:
+    assert SearchParams(sort="latest_desc").sort == "published_desc"
+    assert SearchParams(sort="latest_asc").sort == "published_asc"
+    assert SearchParams(sort="hot_asc").sort == "published_desc"
+    assert SearchParams(sort="popularity_asc").sort == "published_desc"
+    assert RankingParams(sort="count").sort == "movies"
+    assert RankingParams(sort="movies").sort == "movies"
+    assert RankingParams(sort="nonsense").sort == "popularity"
 
 
 def test_search_params_enforce_structural_limits() -> None:

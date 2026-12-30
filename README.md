@@ -126,7 +126,7 @@ Sync exit codes: `0` success, `1` failed pages/details above tolerance or unreac
 <details>
 <summary><b>URL Query Parameters & Examples</b></summary>
 
-Every search state maps directly to URL query parameters on `/`. Entity directory pages (`/characters`, `/authors`, `/tags`, `/origins`, `/categories`) also accept `?q=<name>` and `?sort=hot|popularity|count|favorites|views`.
+Every search state maps directly to URL query parameters on `/`. Entity directory pages (`/characters`, `/authors`, `/tags`, `/origins`, `/categories`) also accept `?q=<name>` and `?sort=hot|popularity|movies|favorites|views`.
 
 | Category | Parameters |
 |---|---|
@@ -134,7 +134,7 @@ Every search state maps directly to URL query parameters on `/`. Entity director
 | Entities | `author_any`, `author_not`, `character_any`, `character_not`, `origin_any`, `origin_not` |
 | Tags | `tag_all` (every tag required), `tag_any` (any tag matches), `tag_not` (exclude tags) |
 | Ranges | `published_from`, `published_to` (`YYYY-MM-DD`), `min_views`, `max_views`, `min_favorites`, `max_favorites` |
-| Sort & Paging | `sort=hot\|popularity\|favorites\|latest\|views` (or `*_desc` / `*_asc`), `page`, `lang=zh-Hans\|ja\|en` |
+| Sort & Paging | `sort=hot\|popularity\|favorites\|latest\|views` (shorthand) or `published_desc\|published_asc\|favorites_desc\|favorites_asc\|views_desc\|views_asc\|hot_desc\|popularity_desc`, `page`, `lang=zh-Hans\|ja\|en` |
 
 Entity parameters accept comma-separated upstream IDs (up to 20 per parameter):
 

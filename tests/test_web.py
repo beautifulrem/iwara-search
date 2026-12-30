@@ -795,3 +795,28 @@ def test_filter_sheet_defaults_and_title_mode_gating(client: TestClient) -> None
     assert "active-filters" in multi
     assert "Match any" in multi
     assert "title_mode=any" in multi.split('rel="canonical"')[1].split(">")[0]
+
+
+def test_sort_query_aliases(client: TestClient) -> None:
+    # Directory sort alias: count -> movies
+    authors_count = assert_html(client.get("/authors", params={"sort": "count"}))
+    authors_movies = assert_html(client.get("/authors", params={"sort": "movies"}))
+    assert authors_count == authors_movies
+    assert '<link rel="canonical" href="http://testserver/authors?sort=movies"' in authors_count
+
+    # Search sort aliases: latest_asc -> published_asc, latest_desc -> published_desc
+    latest_asc = assert_html(client.get("/", params={"sort": "latest_asc"}))
+    published_asc = assert_html(client.get("/", params={"sort": "published_asc"}))
+    assert latest_asc == published_asc
+    assert latest_asc.index("sunrise yelan mix") < latest_asc.index("キヴォトス")
+
+    latest_desc = assert_html(client.get("/", params={"sort": "latest_desc"}))
+    published_desc = assert_html(client.get("/", params={"sort": "published_desc"}))
+    assert latest_desc == published_desc
+    assert latest_desc.index("キヴォトス") < latest_desc.index("sunrise yelan mix")
+
+    # Unsupported sort suffixes fall back safely to defaults without 422
+    for invalid in ("hot_asc", "popularity_asc"):
+        assert assert_html(client.get("/", params={"sort": invalid})) == published_desc
+    authors_default = assert_html(client.get("/authors"))
+    assert assert_html(client.get("/authors", params={"sort": "invalid"})) == authors_default
