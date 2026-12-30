@@ -111,12 +111,19 @@
     <p>{{ tr("results.empty.body") }}</p>
     <ul class="empty-state__tips">
       <li>{{ tr("results.empty.tip_short") }}</li>
+      {% if relax_title_mode_href %}
       <li>{{ tr("results.empty.tip_any") }}</li>
+      {% endif %}
+      {% if active_filters %}
       <li>{{ tr("results.empty.tip_filters") }}</li>
+      {% endif %}
     </ul>
     <div class="empty-state__actions">
+      {% if relax_title_mode_href %}
+      <a class="btn btn--primary" href="{{ relax_title_mode_href }}">{{ tr("results.empty.match_any") }}</a>
+      {% endif %}
       {% if active_filters %}
-      <a class="btn btn--primary" href="{{ clear_filters_href }}">{{ tr("filter.clear_all") }}</a>
+      <a class="btn {% if relax_title_mode_href %}btn--secondary{% else %}btn--primary{% endif %}" href="{{ clear_filters_href }}">{{ tr("filter.clear_all") }}</a>
       {% endif %}
       <a class="btn btn--secondary" href="/">{{ tr("results.empty.browse_all") }}</a>
     </div>

@@ -57,6 +57,7 @@
 "results.empty.tip_short" = "短いキーワード（キャラ名だけなど）の方がヒットしやすくなります。"
 "results.empty.tip_any" = "絞り込みでキーワードの一致方法を「いずれか」に変更します。"
 "results.empty.tip_filters" = "除外条件を減らすか、日付・人気指標の範囲を広げます。"
+"results.empty.match_any" = "いずれかのキーワードで検索"
 "results.empty.browse_all" = "すべての動画を見る"
 
 "empty_db.title" = "データベースはまだ空です"

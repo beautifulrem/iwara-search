@@ -57,6 +57,7 @@
 "results.empty.tip_short" = "Shorter keywords match more easily, such as just a character name."
 "results.empty.tip_any" = "Switch keyword matching to “any” in the filters."
 "results.empty.tip_filters" = "Remove exclusions or widen the date and popularity ranges."
+"results.empty.match_any" = "Match any keyword"
 "results.empty.browse_all" = "Browse all videos"
 
 "empty_db.title" = "The database is empty"

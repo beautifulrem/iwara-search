@@ -57,6 +57,7 @@
 "results.empty.tip_short" = "关键词越短越容易命中，例如只输入角色名。"
 "results.empty.tip_any" = "在筛选中把关键词匹配方式改为“任一”。"
 "results.empty.tip_filters" = "减少排除条件，或扩大日期与热度范围。"
+"results.empty.match_any" = "匹配任一关键词"
 "results.empty.browse_all" = "浏览全部视频"
 
 "empty_db.title" = "数据库还是空的"

@@ -501,6 +501,11 @@ def index(
         "active_filters": active_chips,
         "active_filter_count": len(active_chips),
         "clear_filters_href": search_href({}, q=filters.q or None, sort=query.get("sort")),
+        "relax_title_mode_href": (
+            search_href(query, title_mode="any")
+            if filters.has_multi_token_query() and filters.title_mode == "all"
+            else None
+        ),
         "quick_sorts": [
             {
                 "value": mode,
