@@ -369,6 +369,35 @@ def test_state_and_missing_detail_queue(store: CrawlStore):
     assert store.movies_missing_detail() == [9]
 
 
+def test_movies_missing_detail_includes_relisted_missing(store: CrawlStore):
+    with store.transaction():
+        for sid in (10, 11, 12, 13):
+            store.upsert_movie_list_item(
+                MovieListItem(sid, f"https://oreno3d.com/movies/{sid}", f"t{sid}", None, None, None, None)
+            )
+        # 10 stays active without detail; 11 is confirmed missing; 12 is suppressed; 13 is detailed.
+        store.mark_movie_missing(11, "https://oreno3d.com/movies/11")
+        store.apply_movie_detail(make_detail(13, title="detailed"))
+    store.suppress_movies([12])
+
+    assert store.movies_missing_detail() == [10]
+
+    # Re-listing a previously missing movie clears detail_fetched_at while keeping status='missing'.
+    with store.transaction():
+        store.upsert_movie_list_item(
+            MovieListItem(11, "https://oreno3d.com/movies/11", "t11", None, None, None, None)
+        )
+    assert store.conn.execute(
+        "SELECT status, detail_fetched_at FROM movies WHERE source_site_id = 11"
+    ).fetchone()[:2] == ("missing", None)
+    assert store.movies_missing_detail() == [11, 10]
+
+    # Re-confirming missing sets a non-null detail_fetched_at and removes it from the queue.
+    with store.transaction():
+        store.mark_movie_missing(11, "https://oreno3d.com/movies/11")
+    assert store.movies_missing_detail() == [10]
+
+
 def test_transactions_roll_back_and_nest(store: CrawlStore):
     def failing_unit_of_work() -> None:
         with store.transaction():

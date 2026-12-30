@@ -570,7 +570,7 @@ class CrawlStore:
         rows = self.conn.execute(
             """
             SELECT source_site_id FROM movies
-            WHERE status = 'active' AND detail_fetched_at IS NULL
+            WHERE status IN ('active', 'missing') AND detail_fetched_at IS NULL
             ORDER BY source_site_id DESC
             """
         ).fetchall()
