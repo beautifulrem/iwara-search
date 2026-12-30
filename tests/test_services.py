@@ -1125,3 +1125,271 @@ def test_sync_latest_replay_recovers_relisted_missing_movie_after_abort(store: C
     assert recovery_client.detail_calls == [14]
     assert store.conn.execute("SELECT status FROM movies WHERE source_site_id = 14").fetchone()[0] == "active"
     assert 14 in detailed_ids(store)
+
+
+# --- full sync checkpoint boundary ids & empty-page resume backtracking -----------------------
+
+
+class RealisticBeyondEndClient(RichFakeClient):
+    """Mirrors parsers.py: beyond-end fetches return last_page == page with items == []."""
+
+    async def fetch_listing_page(self, page: int) -> ListingPage:
+        listing = await super().fetch_listing_page(page)
+        return ListingPage(page=listing.page, last_page=max(page, listing.last_page), items=listing.items)
+
+
+def _assert_catalog_matches(
+    actual: CrawlStore,
+    baseline: CrawlStore,
+    *,
+    expected_total: int,
+    probe_ids: list[int],
+) -> None:
+    from search_iwara.storage.search_index import verify_indexes
+
+    def snapshot(s: CrawlStore) -> dict[str, object]:
+        movies = [
+            tuple(row)
+            for row in s.conn.execute(
+                """
+                SELECT m.source_site_id, m.title, m.status, m.published_at, m.view_count,
+                       m.favorite_count, a.source_site_id, m.detail_fetched_at IS NOT NULL
+                FROM movies m
+                LEFT JOIN authors a ON a.id = m.author_id
+                ORDER BY m.source_site_id
+                """
+            )
+        ]
+        stats = [
+            tuple(row)
+            for row in s.conn.execute(
+                """
+                SELECT kind, source_id, name, movie_count, total_views, total_favorites, popularity
+                FROM entity_stats ORDER BY kind, source_id
+                """
+            )
+        ]
+        active_meta = s.conn.execute("SELECT value FROM app_meta WHERE key = 'active_movies'").fetchone()[0]
+        return {"movies": movies, "entity_stats": stats, "active_movies": active_meta}
+
+    assert actual.conn.execute("SELECT COUNT(*) FROM crawl_errors").fetchone()[0] == 0
+    assert snapshot(actual) == snapshot(baseline)
+    assert snapshot(actual)["active_movies"] == str(expected_total)
+    assert actual.conn.execute("SELECT COUNT(*) FROM movies").fetchone()[0] == expected_total
+    assert (
+        actual.conn.execute("SELECT COUNT(DISTINCT source_site_id) FROM movies").fetchone()[0]
+        == expected_total
+    )
+    for table, col in (
+        ("movie_tags", "tag_id"),
+        ("movie_origins", "origin_id"),
+        ("movie_characters", "character_id"),
+    ):
+        total_rows = actual.conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+        distinct_rows = actual.conn.execute(
+            f"SELECT COUNT(*) FROM (SELECT DISTINCT movie_id, {col} FROM {table})"
+        ).fetchone()[0]
+        assert total_rows == distinct_rows
+
+    search_actual = SearchStore(actual.conn)
+    search_base = SearchStore(baseline.conn)
+    cjk_tokens = ["月", "星", "花", "風", "雪", "桜", "海", "空"]
+    for mid in probe_ids:
+        trigram_q = f"archive_m{mid:02d}"
+        got = [
+            m.source_site_id
+            for m in search_actual.search(
+                SearchFilters(q=trigram_q), page=1, page_size=50, max_results=1000
+            ).items
+        ]
+        exp = [
+            m.source_site_id
+            for m in search_base.search(
+                SearchFilters(q=trigram_q), page=1, page_size=50, max_results=1000
+            ).items
+        ]
+        assert got == exp == [mid]
+        short_q = f"{cjk_tokens[mid % len(cjk_tokens)]}{mid % 10}"
+        short_got = sorted(
+            m.source_site_id
+            for m in search_actual.search(
+                SearchFilters(q=short_q), page=1, page_size=50, max_results=1000
+            ).items
+        )
+        short_exp = sorted(
+            m.source_site_id
+            for m in search_base.search(
+                SearchFilters(q=short_q), page=1, page_size=50, max_results=1000
+            ).items
+        )
+        assert mid in short_got
+        assert short_got == short_exp
+
+    verify_indexes(actual.conn)
+
+
+def test_sync_full_resume_backtracks_empty_pages_on_catalog_shrink(tmp_path: Path):
+    ids = list(range(24, 0, -1))  # 8 pages of 3
+    baseline = _open_store(tmp_path / "baseline.sqlite3")
+    resumed_store = _open_store(tmp_path / "resumed.sqlite3")
+    clamped_store = _open_store(tmp_path / "clamped.sqlite3")
+    try:
+        assert full(baseline, RichFakeClient(ids)).clean
+
+        # Run 1: complete 6 pages (18 movies: 24..7); resume page will be 6.
+        run1 = full(resumed_store, RealisticBeyondEndClient(ids), max_pages=6)
+        assert run1.clean
+        assert resumed_store.get_state_int("sync_full_last_completed_page") == 6
+
+        # Upstream deletes 9 movies from pages 1..6 -> 15 surviving movies remain on 5 pages.
+        # Fetching page 6 returns ListingPage(page=6, last_page=6, items=[]).
+        surviving = ids[9:]  # [15..1]: pages 1..3 seen, pages 4..5 unseen [6..1]
+        resume_client = RealisticBeyondEndClient(surviving)
+        run2 = full(resumed_store, resume_client)
+        assert run2.clean
+        assert resume_client.page_calls[:4] == [6, 5, 4, 3]
+        assert resumed_store.get_state_int("sync_full_target_last_page") == 5
+        assert resumed_store.get_state_int("sync_full_last_completed_page") == 5
+        assert set(surviving) <= detailed_ids(resumed_store)
+        _assert_catalog_matches(resumed_store, baseline, expected_total=24, probe_ids=surviving)
+
+        # Idempotent re-run produces zero duplicates and preserves FTS5 integrity.
+        rerun = full(resumed_store, RealisticBeyondEndClient(surviving))
+        assert rerun.clean
+        assert rerun.new_movies == 0
+        _assert_catalog_matches(resumed_store, baseline, expected_total=24, probe_ids=surviving)
+
+        # Clamping case: when the site reports a smaller last_page (< requested page),
+        # _align_resume clamps directly to listing.last_page instead of stepping page-by-page.
+        assert full(clamped_store, RichFakeClient(ids), max_pages=6).clean
+        smaller_catalog = ids[12:]  # 12 surviving movies = 4 pages (last_page=4 < resume page 6)
+        clamp_client = RichFakeClient(smaller_catalog)
+        clamp_run = full(clamped_store, clamp_client)
+        assert clamp_run.clean
+        assert clamp_client.page_calls[:2] == [6, 4]
+        assert 5 not in clamp_client.page_calls
+        assert clamped_store.get_state_int("sync_full_target_last_page") == 4
+        assert clamped_store.get_state_int("sync_full_last_completed_page") == 4
+        _assert_catalog_matches(clamped_store, baseline, expected_total=24, probe_ids=smaller_catalog)
+    finally:
+        baseline.conn.close()
+        resumed_store.conn.close()
+        clamped_store.conn.close()
+
+
+def test_sync_full_resume_recovers_middle_page_failure_with_deletions(tmp_path: Path):
+    ids = list(range(24, 0, -1))  # 8 pages of 3; page 4 = [15, 14, 13]
+    baseline = _open_store(tmp_path / "baseline.sqlite3")
+    resumed_store = _open_store(tmp_path / "resumed.sqlite3")
+    try:
+        assert full(baseline, RichFakeClient(ids)).clean
+
+        # Run 1: pages 1..3 succeed, page 4 fails (freezes checkpoint + boundary IDs),
+        # pages 5..8 succeed and update list_seen_at for [12..1].
+        run1 = full(resumed_store, RichFakeClient(ids, failing_pages={4}))
+        assert run1.failed_pages == 1
+        assert resumed_store.get_state_int("sync_full_last_completed_page") == 3
+        saved_boundary = [
+            int(part)
+            for part in (resumed_store.get_state("sync_full_boundary_movie_ids") or "").split(",")
+            if part
+        ]
+        assert saved_boundary == ids[:9]  # frozen at pages 1..3; excludes post-gap [12..1]
+
+        # Upstream deletes 6 movies (pages 1..2): [18..16] -> p1, [15..13] -> p2, [12..10] -> p3.
+        surviving = ids[6:]  # 18 surviving movies on 6 pages
+        resume_client = RichFakeClient(surviving)
+        run2 = full(resumed_store, resume_client)
+        assert run2.clean
+        assert resume_client.page_calls[:3] == [3, 2, 1]
+        assert resumed_store.get_state_int("sync_full_target_last_page") == 6
+        assert resumed_store.get_state_int("sync_full_last_completed_page") == 6
+        assert set(surviving) <= detailed_ids(resumed_store)
+        _assert_catalog_matches(resumed_store, baseline, expected_total=24, probe_ids=[15, 14, 13])
+
+        # Idempotent re-run produces zero duplicates and preserves FTS5 integrity.
+        rerun = full(resumed_store, RichFakeClient(surviving))
+        assert rerun.clean
+        assert rerun.new_movies == 0
+        _assert_catalog_matches(resumed_store, baseline, expected_total=24, probe_ids=surviving)
+    finally:
+        baseline.conn.close()
+        resumed_store.conn.close()
+
+
+def test_sync_full_resume_unaffected_by_interleaved_sync_latest(store: CrawlStore):
+    ids = list(range(24, 0, -1))  # 8 pages of 3
+    # Run 1: complete pages 1..3 (boundary = [24..16]).
+    assert full(store, FakeClient(ids), max_pages=3).clean
+    boundary_before = store.get_state("sync_full_boundary_movie_ids")
+
+    # Upstream deletes 3 movies from pages 1..3 so unseen [15, 14, 13] shift onto page 3.
+    surviving = ids[3:]  # p1=[21..19], p2=[18..16], p3=[15..13], p4=[12..10], ...
+    # An interleaved sync_latest scans past page 3 and updates movies.list_seen_at on [15..10].
+    latest_summary = latest(store, FakeClient(surviving), stable_page_limit=2, max_pages=4)
+    assert latest_summary.clean
+    assert store.get_state("sync_full_boundary_movie_ids") == boundary_before
+
+    # Resuming sync_full at page 3 sees [15, 14, 13] (not in boundary_ids) and backtracks to page 2
+    # despite sync_latest having updated list_seen_at on [15..13].
+    resumed_client = FakeClient(surviving)
+    resumed_summary = full(store, resumed_client)
+    assert resumed_summary.clean
+    assert resumed_client.page_calls[:2] == [3, 2]
+    assert set(surviving) <= detailed_ids(store)
+
+
+def test_sync_full_empty_page_1_aborts_with_parser_drift(store: CrawlStore):
+    class AllEmptyClient(FakeClient):
+        async def fetch_listing_page(self, page: int) -> ListingPage:
+            self.page_calls.append(page)
+            return ListingPage(page=page, last_page=max(page, 1), items=[])
+
+    # Direct empty page 1 on a fresh full sync.
+    with pytest.raises(SyncAbortedError, match="parser drift") as exc_info:
+        full(store, AllEmptyClient([]))
+    assert isinstance(exc_info.value.__cause__, ParserDriftError)
+    assert runs(store)[-1] == ("full", "failed")
+
+    # After completing 3 pages, backtracking all the way to an empty page 1 still aborts.
+    ids = list(range(24, 0, -1))
+    assert full(store, FakeClient(ids), max_pages=3).clean
+    empty_resume = AllEmptyClient([])
+    with pytest.raises(SyncAbortedError, match="parser drift") as exc_info:
+        full(store, empty_resume)
+    assert empty_resume.page_calls == [3, 2, 1]
+    assert isinstance(exc_info.value.__cause__, ParserDriftError)
+    assert runs(store)[-1] == ("full", "failed")
+
+
+def test_sync_full_legacy_checkpoint_fallback_and_bounded_boundary_window(
+    store: CrawlStore, monkeypatch: pytest.MonkeyPatch
+):
+    import search_iwara.services as services_mod
+
+    monkeypatch.setattr(services_mod, "MAX_FULL_BOUNDARY_IDS", 6)
+    ids = list(range(24, 0, -1))  # 8 pages of 3
+
+    # Rolling window stays bounded to MAX_FULL_BOUNDARY_IDS (6 = most recent 2 pages).
+    assert full(store, FakeClient(ids), max_pages=4).clean
+    saved = [int(part) for part in (store.get_state("sync_full_boundary_movie_ids") or "").split(",") if part]
+    assert saved == ids[6:12]  # pages 3 and 4 only; pages 1 and 2 evicted
+
+    # Simulate a legacy checkpoint with sync_full_round_started_at but no saved boundary IDs.
+    with store.transaction():
+        store.conn.execute("DELETE FROM crawl_state WHERE key = 'sync_full_boundary_movie_ids'")
+    surviving = ids[6:]  # delete pages 1..2 so resume page 4 holds unseen items
+    legacy_client = FakeClient(surviving)
+    assert full(store, legacy_client).clean
+    assert legacy_client.page_calls[0] == 4
+    assert min(legacy_client.page_calls) < 4
+    assert set(surviving) <= detailed_ids(store)
+
+    # Starting a new full pass at page 1 clears previous boundary IDs.
+    restart_client = FakeClient(surviving)
+    assert full(store, restart_client, max_pages=1).clean
+    assert restart_client.page_calls == [1]
+    restarted = [
+        int(part) for part in (store.get_state("sync_full_boundary_movie_ids") or "").split(",") if part
+    ]
+    assert restarted == surviving[:3]
